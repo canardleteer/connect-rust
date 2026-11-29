@@ -75,6 +75,38 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: cargo test --locked --workspace --all-features
 
+  portable-msrv:
+    name: Portable MSRV
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: connectrpc-portable
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read portable MSRV
+        id: msrv
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+          targets: thumbv8m.main-none-eabihf,riscv32imac-unknown-none-elf
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1 (sha-pinned)
+        with:
+          workspaces: connectrpc-portable
+      - run: cargo test --locked --no-default-features
+      - run: cargo test --locked --all-features
+      - name: Check portable feature combinations on bare metal
+        run: |
+          for target in thumbv8m.main-none-eabihf riscv32imac-unknown-none-elf; do
+            cargo check --locked --target "$target" --no-default-features
+            cargo check --locked --target "$target" --features unary
+            cargo check --locked --target "$target" --features unary,json
+          done
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest

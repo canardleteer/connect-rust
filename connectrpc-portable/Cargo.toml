@@ -1,0 +1,22 @@
+[package]
+name = "connectrpc-portable"
+version = "0.9.0"
+description = "Executor-independent Connect RPC for no_std with alloc"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/connectrpc/connect-rust"
+categories = ["network-programming", "no-std"]
+
+[workspace]
+resolver = "2"
+
+[features]
+default = ["unary"]
+unary = []
+json = ["buffa/json"]
+
+[dependencies]
+buffa = { version = "0.9.2", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
