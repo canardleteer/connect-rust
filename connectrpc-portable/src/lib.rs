@@ -15,6 +15,8 @@ mod scratch;
 mod status;
 #[cfg(feature = "unary")]
 mod timeout;
+#[cfg(feature = "unary")]
+pub mod transport;
 
 pub use limits::Limits;
 #[cfg(feature = "unary")]
