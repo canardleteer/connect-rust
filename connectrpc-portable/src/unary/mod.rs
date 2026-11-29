@@ -1,6 +1,7 @@
 //! Transport-neutral unary Connect POSTs.
 
 mod client;
+mod server;
 
 use core::marker::PhantomData;
 
@@ -10,6 +11,7 @@ pub use client::{
     CallError, CallOptions, Client, ClientBuffers, ClientTransport, RemoteError, Reply,
     ResponseReceiver, WireRequest,
 };
+pub use server::{Request, RequestError, Response, ResponseError, WireResponse};
 
 const PROTO: &str = "application/proto";
 const JSON: &str = "application/json";

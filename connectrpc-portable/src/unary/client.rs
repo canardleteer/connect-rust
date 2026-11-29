@@ -487,4 +487,62 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn rejects_oversized_requests_before_exchange() {
+        let mut client = Client::new(
+            Peer {
+                code: 200,
+                headers: &[],
+                bytes: &[],
+            },
+            Limits {
+                max_request_bytes: 0,
+                ..Limits::default()
+            },
+        );
+        let mut receive = [0; 8];
+        let result = ready(client.call(
+            &ECHO,
+            &StringValue {
+                value: "x".into(),
+                ..Default::default()
+            },
+            CallOptions::default(),
+            buffers(&mut [0; 8], &mut receive, &mut SizeCache::new()),
+        ));
+        assert!(matches!(
+            result,
+            Err(CallError::Encode(binary::EncodeError::WireLimit {
+                limit: 0,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn adapter_must_report_a_complete_response() {
+        let limits = Limits::default();
+        let mut output = [0; 8];
+        let mut receiver = ResponseReceiver {
+            limits: &limits,
+            output: &mut output,
+            head: None,
+            length: None,
+        };
+        let headers = [Header::new("content-type", b"application/proto")];
+        assert!(matches!(
+            ready(receiver.read(&mut Fragmented(b""))),
+            Err(CallError::Protocol(ProtocolError::ResponseState))
+        ));
+        receiver.set_head(200, &headers).unwrap();
+        assert_eq!(
+            receiver.set_head(200, &headers),
+            Err(ProtocolError::ResponseState)
+        );
+        assert!(matches!(
+            receiver.complete::<Empty, ()>(),
+            Err(CallError::Protocol(ProtocolError::ResponseState))
+        ));
+    }
 }

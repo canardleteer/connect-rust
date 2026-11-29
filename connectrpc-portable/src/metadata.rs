@@ -99,6 +99,19 @@ pub struct ReplyMetadata {
     pub trailers: Metadata,
 }
 
+impl ReplyMetadata {
+    pub(crate) fn into_unary_headers(self) -> Metadata {
+        let mut headers = self.headers;
+        headers.0.extend(
+            self.trailers
+                .0
+                .into_iter()
+                .map(|(name, value)| (alloc::format!("trailer-{name}"), value)),
+        );
+        headers
+    }
+}
+
 pub(crate) fn strip_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
     let (start, rest) = name.split_at_checked(prefix.len())?;
     start.eq_ignore_ascii_case(prefix).then_some(rest)
