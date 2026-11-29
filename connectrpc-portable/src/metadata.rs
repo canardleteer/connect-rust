@@ -79,6 +79,13 @@ impl Metadata {
             .map(|(name, value)| Header::new(name, value.as_bytes()))
     }
 
+    #[cfg(feature = "streaming")]
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
     /// Decode all values of a binary metadata field. Joined HTTP values
     /// produce one item for each comma-separated base64 value.
     pub fn binary_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Vec<u8>> + 'a {
@@ -99,6 +106,7 @@ pub struct ReplyMetadata {
     pub trailers: Metadata,
 }
 
+#[cfg(feature = "unary")]
 impl ReplyMetadata {
     pub(crate) fn into_unary_headers(self) -> Metadata {
         let mut headers = self.headers;

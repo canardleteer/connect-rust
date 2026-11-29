@@ -9,19 +9,21 @@ extern crate alloc;
 
 pub mod binary;
 mod limits;
-#[cfg(feature = "unary")]
+#[cfg(any(feature = "unary", feature = "streaming"))]
 mod metadata;
 mod scratch;
 mod status;
+#[cfg(feature = "streaming")]
+pub mod streaming;
 #[cfg(feature = "unary")]
 mod timeout;
-#[cfg(feature = "unary")]
+#[cfg(any(feature = "unary", feature = "streaming"))]
 pub mod transport;
 #[cfg(feature = "unary")]
 pub mod unary;
 
 pub use limits::Limits;
-#[cfg(feature = "unary")]
+#[cfg(any(feature = "unary", feature = "streaming"))]
 pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};
 pub use scratch::{Scratch, ScratchError};
 pub use status::{Code, ErrorDetail, Status};

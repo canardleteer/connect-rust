@@ -1,0 +1,303 @@
+//! Incremental Connect envelope framing for identity-encoded HTTP bodies.
+//!
+//! HTTP adapters supply the body I/O, deadlines and connection disposition.
+//! An envelope can span any number of HTTP chunks or DATA frames.
+
+mod end_stream;
+
+pub use end_stream::{EndStream, EndStreamError};
+
+use crate::{
+    Limits,
+    transport::{BodyError, BodyRead, BodyWrite, write_all},
+};
+
+const HEADER_SIZE: usize = 5;
+const COMPRESSED: u8 = 0x01;
+const END_STREAM: u8 = 0x02;
+
+/// The direction of a Connect envelope sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    /// A request sequence ends at the HTTP end-of-body.
+    Request,
+    /// A response sequence ends with a terminal JSON envelope.
+    Response,
+}
+
+impl Direction {
+    const fn message_limit(self, limits: &Limits) -> usize {
+        match self {
+            Self::Request => limits.max_request_bytes,
+            Self::Response => limits.max_response_bytes,
+        }
+    }
+}
+
+/// One complete envelope from the peer.
+#[derive(Debug)]
+pub enum Frame<'a> {
+    /// A message borrowing the caller's receive slice.
+    Message(&'a [u8]),
+    /// The final response envelope and its trailing metadata.
+    End(EndStream),
+}
+
+/// Failure receiving or sending an envelope.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EnvelopeError<E> {
+    /// The operation violated a body I/O or storage limit.
+    #[error(transparent)]
+    Body(#[from] BodyError<E>),
+    /// The peer marked an envelope as compressed.
+    #[error("compressed Connect envelopes require a negotiated compression codec")]
+    Compression,
+    /// The HTTP body ended in the middle of an envelope.
+    #[error("incomplete Connect envelope")]
+    Truncated,
+    /// The response body ended before an end-stream envelope.
+    #[error("missing Connect end-stream envelope")]
+    MissingEnd,
+    /// A request contained an end-stream envelope.
+    #[error("unexpected Connect end-stream envelope in request")]
+    UnexpectedEnd,
+    /// The terminal response failed to encode or decode.
+    #[error(transparent)]
+    EndStream(#[from] EndStreamError),
+    /// The finish operation does not apply to this direction.
+    #[error("incorrect Connect finish operation for the stream direction")]
+    Direction,
+    /// An envelope operation failed, was canceled, or already finished.
+    #[error("Connect envelope sequence is closed")]
+    Closed,
+}
+
+#[derive(PartialEq, Eq)]
+enum State {
+    Open,
+    Finished,
+    Interrupted,
+}
+
+/// Reads one envelope at a time into supplied storage.
+///
+/// If reading fails or its future is dropped while pending, retire this
+/// reader and let the adapter dispose of the remaining HTTP body.
+pub struct EnvelopeReader {
+    direction: Direction,
+    state: State,
+}
+
+impl EnvelopeReader {
+    /// Begin a request or response sequence.
+    pub const fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            state: State::Open,
+        }
+    }
+
+    /// Read the next message or terminal response.
+    ///
+    /// A request returns `None` at HTTP end-of-body. A response returns the
+    /// terminal frame once, then `None`. The adapter owns any remaining
+    /// HTTP framing and decides whether the connection is reusable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid envelopes, missing termination,
+    /// input exceeding either budget, or a transport failure.
+    pub async fn next<'a, R: BodyRead>(
+        &mut self,
+        body: &mut R,
+        receive: &'a mut [u8],
+        limits: &Limits,
+    ) -> Result<Option<Frame<'a>>, EnvelopeError<R::Error>> {
+        match self.state {
+            State::Finished => return Ok(None),
+            State::Interrupted => return Err(EnvelopeError::Closed),
+            State::Open => self.state = State::Interrupted,
+        }
+        let mut header = [0; HEADER_SIZE];
+        if !fill(body, &mut header).await? {
+            if self.direction == Direction::Response {
+                return Err(EnvelopeError::MissingEnd);
+            }
+            self.state = State::Finished;
+            return Ok(None);
+        }
+        let [flags, a, b, c, d] = header;
+        if flags & COMPRESSED != 0 {
+            return Err(EnvelopeError::Compression);
+        }
+        let terminal = flags & END_STREAM != 0;
+        if terminal && self.direction == Direction::Request {
+            return Err(EnvelopeError::UnexpectedEnd);
+        }
+        let length = u32::from_be_bytes([a, b, c, d]) as usize;
+        let limit = if terminal {
+            limits.max_error_bytes
+        } else {
+            self.direction.message_limit(limits)
+        };
+        if length > limit {
+            return Err(BodyError::Limit(limit).into());
+        }
+        let capacity = receive.len();
+        let payload = receive
+            .get_mut(..length)
+            .ok_or(BodyError::OutputTooSmall(capacity))?;
+        if !fill(body, payload).await? {
+            return Err(EnvelopeError::Truncated);
+        }
+        if terminal {
+            let end = EndStream::decode(payload, limits)?;
+            self.state = State::Finished;
+            Ok(Some(Frame::End(end)))
+        } else {
+            self.state = State::Open;
+            Ok(Some(Frame::Message(payload)))
+        }
+    }
+}
+
+async fn fill<R: BodyRead>(
+    body: &mut R,
+    output: &mut [u8],
+) -> Result<bool, EnvelopeError<R::Error>> {
+    let mut filled = 0;
+    while filled < output.len() {
+        let rest = &mut output[filled..];
+        let count = body.read(rest).await.map_err(BodyError::Transport)?;
+        if count == 0 {
+            if filled == 0 {
+                return Ok(false);
+            }
+            return Err(EnvelopeError::Truncated);
+        }
+        if count > rest.len() {
+            return Err(BodyError::Progress.into());
+        }
+        filled += count;
+    }
+    Ok(true)
+}
+
+/// Writes an envelope sequence with no body-sized copy or internal queue.
+///
+/// A write that fails or is dropped while pending closes this writer.
+/// The adapter decides how to retire the HTTP body or reset the stream.
+pub struct EnvelopeWriter {
+    direction: Direction,
+    state: State,
+}
+
+impl EnvelopeWriter {
+    /// Begin a request or response sequence.
+    pub const fn new(direction: Direction) -> Self {
+        Self {
+            direction,
+            state: State::Open,
+        }
+    }
+
+    /// Write and flush one encoded message without finishing the HTTP body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sequence is closed, the wire limit is
+    /// exceeded, or the adapter cannot write or flush the envelope.
+    pub async fn message<W: BodyWrite>(
+        &mut self,
+        body: &mut W,
+        payload: &[u8],
+        limits: &Limits,
+    ) -> Result<(), EnvelopeError<W::Error>> {
+        self.require_open()?;
+        let length = wire_length(payload.len(), self.direction.message_limit(limits))?;
+        self.state = State::Interrupted;
+        write_frame(body, 0, length, payload).await?;
+        body.flush().await.map_err(BodyError::Transport)?;
+        self.state = State::Open;
+        Ok(())
+    }
+
+    /// Half-close a request by completing its HTTP body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this writer cannot finish a request.
+    pub async fn finish_request<W: BodyWrite>(
+        &mut self,
+        body: &mut W,
+    ) -> Result<(), EnvelopeError<W::Error>> {
+        self.require_open()?;
+        if self.direction != Direction::Request {
+            return Err(EnvelopeError::Direction);
+        }
+        self.finish(body).await
+    }
+
+    /// Write the terminal response and complete its HTTP body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this writer cannot finish a response, the end
+    /// does not fit in the supplied scratch or budget, or I/O fails.
+    pub async fn finish_response<W: BodyWrite>(
+        &mut self,
+        body: &mut W,
+        end: &EndStream,
+        scratch: &mut [u8],
+        limits: &Limits,
+    ) -> Result<(), EnvelopeError<W::Error>> {
+        self.require_open()?;
+        if self.direction != Direction::Response {
+            return Err(EnvelopeError::Direction);
+        }
+        let size = end.encode(scratch, limits)?;
+        let length = wire_length(size, limits.max_error_bytes)?;
+        self.state = State::Interrupted;
+        write_frame(body, END_STREAM, length, &scratch[..size]).await?;
+        self.finish(body).await
+    }
+
+    fn require_open<E>(&self) -> Result<(), EnvelopeError<E>> {
+        if self.state == State::Open {
+            Ok(())
+        } else {
+            Err(EnvelopeError::Closed)
+        }
+    }
+
+    async fn finish<W: BodyWrite>(&mut self, body: &mut W) -> Result<(), EnvelopeError<W::Error>> {
+        self.state = State::Interrupted;
+        body.finish().await.map_err(BodyError::Transport)?;
+        self.state = State::Finished;
+        Ok(())
+    }
+}
+
+fn wire_length<E>(size: usize, limit: usize) -> Result<u32, BodyError<E>> {
+    let limit = limit.min(u32::MAX as usize);
+    if size > limit {
+        return Err(BodyError::Limit(limit));
+    }
+    Ok(size as u32)
+}
+
+async fn write_frame<W: BodyWrite>(
+    body: &mut W,
+    flags: u8,
+    length: u32,
+    payload: &[u8],
+) -> Result<(), BodyError<W::Error>> {
+    let mut header = [flags; HEADER_SIZE];
+    header[1..].copy_from_slice(&length.to_be_bytes());
+    write_all(body, &header).await?;
+    write_all(body, payload).await
+}
+
+#[cfg(test)]
+mod tests;

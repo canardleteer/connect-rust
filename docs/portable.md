@@ -7,11 +7,12 @@ supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
 serve a call in one task with a handler that borrows local state.
 
 The default `unary` feature enables the generated client and server APIs.
-With default features disabled the crate exposes the codecs, scratch storage,
+The independent `streaming` feature enables Connect envelope framing.
+With both disabled the crate exposes binary codecs, scratch storage,
 limits, and status types. The `json` feature adds ProtoJSON message support.
-Connect status bodies use JSON in both unary builds. This profile covers unary
-POSTs. Streaming, GET, compression, TLS setup, gRPC, and gRPC-Web are outside
-the current portable API.
+Connect status bodies and terminal responses use JSON in all profiles.
+The portable HTTP profile uses POST and identity encoding. GET,
+TLS setup, gRPC, and gRPC-Web are outside the portable API.
 
 ## Generate bindings
 
@@ -123,3 +124,29 @@ supports that operation.
 | Deadline or cancellation | Adapter reports `TransportError::Deadline` or `Canceled`. A zero timeout receives `deadline_exceeded` (504). | The expired future and its borrows are released. Apply the transport's cleanup rules. |
 | Transport loss or partial body | Adapter reports `TransportError::Io` or `Truncated` before message decoding. | Reclaim storage and close the affected connection or stream. |
 | Error JSON exceeds the error body budget | Server sends the code alone when it fits. Otherwise it sends the HTTP status with an empty body and the client uses the HTTP fallback mapping. | Caller output stays bounded. A complete response can leave the connection reusable. |
+
+## Streaming envelopes
+
+Use `--no-default-features --features streaming` for envelope framing
+without unary. A `streaming::EnvelopeReader` reads five header bytes,
+checks the announced length and fills the caller's slice. A returned
+`Frame::Message` borrows the slice. Decode it with the message codec and
+finish using the borrow before reusing the slice. A `Frame::End` contains
+the final error, if any, and trailing metadata. The message directions
+use the corresponding request and response limits. Terminal JSON uses
+the error-body limit and the metadata count and byte limits.
+
+`EnvelopeWriter::message` writes and flushes one message. The adapter
+implements `BodyWrite::flush` when its writer buffers output. Finish a
+request with `finish_request` and a response with `finish_response`.
+Terminal serialization uses a temporary allocation from the global
+heap and checks its wire size before writing. The terminal envelope
+logically ends the response. The adapter drains remaining HTTP framing
+within its limits or retires the connection or stream.
+
+An incomplete envelope yields `EnvelopeError::Truncated`. EOF before
+the response terminal yields `MissingEnd`. Invalid terminal JSON or
+metadata yields `EndStream`. An unrecognized or missing terminal error
+code maps to `unknown` and preserves the error message and details.
+Dropped pending I/O closes the envelope reader or writer and releases
+its borrowed storage. The adapter handles transport cleanup.

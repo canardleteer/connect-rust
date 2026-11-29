@@ -77,6 +77,12 @@ pub trait BodyWrite {
     /// Write some bytes. A successful nonempty write must make progress.
     async fn write(&mut self, input: &[u8]) -> Result<usize, TransportError<Self::Error>>;
 
+    /// Make written bytes available to the peer. Buffered adapters override
+    /// this operation so a stream can deliver each message progressively.
+    async fn flush(&mut self) -> Result<(), TransportError<Self::Error>> {
+        Ok(())
+    }
+
     /// Complete the HTTP body.
     async fn finish(&mut self) -> Result<(), TransportError<Self::Error>>;
 }
@@ -142,6 +148,14 @@ pub async fn read_body<R: BodyRead>(
 /// adapter deadline, cancellation, or I/O failure.
 pub async fn write_body<W: BodyWrite>(
     writer: &mut W,
+    input: &[u8],
+) -> Result<(), BodyError<W::Error>> {
+    write_all(writer, input).await?;
+    Ok(writer.finish().await?)
+}
+
+pub(crate) async fn write_all<W: BodyWrite>(
+    writer: &mut W,
     mut input: &[u8],
 ) -> Result<(), BodyError<W::Error>> {
     while !input.is_empty() {
@@ -151,7 +165,7 @@ pub async fn write_body<W: BodyWrite>(
         }
         input = &input[written..];
     }
-    Ok(writer.finish().await?)
+    Ok(())
 }
 
 #[cfg(test)]

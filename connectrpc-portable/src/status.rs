@@ -111,30 +111,38 @@ impl Status {
 
     #[cfg(feature = "unary")]
     pub(crate) fn from_wire(body: &[u8], fallback: Code) -> Self {
-        #[derive(Deserialize)]
-        struct WireStatus {
-            code: Option<String>,
-            message: Option<String>,
-            #[serde(default)]
-            details: Vec<ErrorDetail>,
-        }
+        serde_json::from_slice::<WireStatus>(body)
+            .map(|received| received.with_fallback(fallback))
+            .unwrap_or_else(|_| Self::new(fallback))
+    }
+}
 
-        match serde_json::from_slice::<WireStatus>(body) {
-            Ok(received) => Self {
-                code: received
-                    .code
-                    .as_deref()
-                    .and_then(|name| {
-                        Code::deserialize(serde::de::value::StrDeserializer::<
-                            serde::de::value::Error,
-                        >::new(name))
-                        .ok()
-                    })
-                    .unwrap_or(fallback),
-                message: received.message,
-                details: received.details,
-            },
-            Err(_) => Self::new(fallback),
+#[cfg(any(feature = "unary", feature = "streaming"))]
+#[derive(Deserialize)]
+pub(crate) struct WireStatus {
+    code: Option<String>,
+    message: Option<String>,
+    #[serde(default)]
+    details: Vec<ErrorDetail>,
+}
+
+#[cfg(any(feature = "unary", feature = "streaming"))]
+impl WireStatus {
+    pub(crate) fn with_fallback(self, fallback: Code) -> Status {
+        let code = self
+            .code
+            .as_deref()
+            .and_then(|name| {
+                Code::deserialize(
+                    serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name),
+                )
+                .ok()
+            })
+            .unwrap_or(fallback);
+        Status {
+            code,
+            message: self.message,
+            details: self.details,
         }
     }
 }
