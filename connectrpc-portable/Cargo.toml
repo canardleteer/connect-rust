@@ -13,10 +13,11 @@ resolver = "2"
 
 [features]
 default = ["unary"]
-unary = []
+unary = ["dep:base64"]
 json = ["buffa/json"]
 
 [dependencies]
+base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
 buffa = { version = "0.9.2", default-features = false }
 bytes = { version = "1.6.1", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

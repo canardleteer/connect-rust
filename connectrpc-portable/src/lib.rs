@@ -9,9 +9,17 @@ extern crate alloc;
 
 pub mod binary;
 mod limits;
+#[cfg(feature = "unary")]
+mod metadata;
 mod scratch;
 mod status;
+#[cfg(feature = "unary")]
+mod timeout;
 
 pub use limits::Limits;
+#[cfg(feature = "unary")]
+pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};
 pub use scratch::{Scratch, ScratchError};
 pub use status::{Code, ErrorDetail, Status};
+#[cfg(feature = "unary")]
+pub use timeout::{InvalidTimeout, Timeout};
