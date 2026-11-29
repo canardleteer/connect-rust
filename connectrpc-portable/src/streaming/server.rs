@@ -184,14 +184,8 @@ impl<'a> Request<'a> {
                 .await;
         }
         let (result, request_complete) = {
-            let mut inbound = RequestStream {
-                transport,
-                limits: self.limits,
-                codec: method.request_codec(self.codec),
-                receive: buffers.receive,
-                framing: EnvelopeReader::new(Direction::Request),
-                state: State::Open,
-            };
+            let mut inbound =
+                self.request_stream(transport, method.request_codec(self.codec), buffers.receive);
             let result = if self.timeout.is_some_and(|time| time.duration().is_zero()) {
                 Ok(Response::error(Status::new(Code::DeadlineExceeded)))
             } else {
@@ -231,6 +225,93 @@ impl<'a> Request<'a> {
                 metadata: response.metadata.trailers,
             })
             .await
+    }
+
+    /// Dispatch a bidirectional call using independently driven body halves.
+    ///
+    /// The handler can read and write concurrently and returns the response
+    /// terminal envelope. The caller drives the deadline and disposes of the
+    /// exchange if dispatch returns an I/O error or is dropped. An early
+    /// response can finish while the request body is still open.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local response, codec, or transport failure. Request errors
+    /// that can be reported to the peer are sent as terminal statuses.
+    #[cfg(feature = "bidirectional")]
+    pub async fn handle_bidirectional<In, Out, R, W>(
+        &self,
+        method: &Method<In, Out>,
+        bodies: (&mut R, &mut W),
+        buffers: ServerBuffers<'_, '_>,
+        handler: impl AsyncFnOnce(
+            &mut RequestStream<'_, In, R>,
+            &mut ResponseWriter<'_, Out, W>,
+        ) -> Result<EndStream, CallError<R::Error>>,
+    ) -> Result<(), CallError<R::Error>>
+    where
+        In: HasMessageView,
+        Out: Message,
+        R: BodyRead,
+        W: ResponseTransport<Error = R::Error>,
+    {
+        let (reader, writer) = bodies;
+        #[cfg(feature = "json")]
+        if self.codec == Codec::Json && method.json_request.is_none() {
+            return RequestError::Protocol(ProtocolError::ContentType)
+                .respond(writer, self.limits)
+                .await;
+        }
+
+        let mut requests =
+            self.request_stream(reader, method.request_codec(self.codec), buffers.receive);
+        let mut response = self.responder(
+            writer,
+            buffers.send,
+            buffers.size_cache,
+            method.response_codec(self.codec),
+            false,
+        );
+        let end = if self.timeout.is_some_and(|time| time.duration().is_zero()) {
+            EndStream {
+                error: Some(Status::new(Code::DeadlineExceeded)),
+                ..EndStream::default()
+            }
+        } else {
+            match handler(&mut requests, &mut response).await {
+                Ok(end) => end,
+                Err(error) if requests.state == State::Interrupted => {
+                    let Some(code) = bidirectional_request_failure(&error) else {
+                        return Err(error);
+                    };
+                    let mut status = Status::new(code);
+                    status.message = Some(error.to_string());
+                    EndStream {
+                        error: Some(status),
+                        ..EndStream::default()
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        response.request_complete = requests.is_half_closed();
+        response.finish(&end).await
+    }
+
+    fn request_stream<'io, M, R>(
+        &'io self,
+        transport: &'io mut R,
+        codec: MessageCodec<'io, M>,
+        receive: &'io mut [u8],
+    ) -> RequestStream<'io, M, R> {
+        RequestStream {
+            transport,
+            limits: self.limits,
+            codec,
+            receive,
+            framing: EnvelopeReader::new(Direction::Request),
+            state: State::Open,
+        }
     }
 
     fn responder<'io, M, T>(
@@ -274,7 +355,7 @@ impl<'a> Request<'a> {
     }
 }
 
-/// Lends one request message at a time to a client-streaming handler.
+/// Lends one request message at a time to a streaming handler.
 pub struct RequestStream<'a, M, R> {
     transport: &'a mut R,
     limits: &'a Limits,
@@ -342,7 +423,23 @@ fn request_failure_code<E>(error: &CallError<E>) -> Option<Code> {
     }
 }
 
-/// Caller-owned request and response storage for server streaming.
+#[cfg(feature = "bidirectional")]
+fn bidirectional_request_failure<E>(error: &CallError<E>) -> Option<Code> {
+    match error {
+        CallError::Decode(_)
+        | CallError::Envelope(
+            EnvelopeError::Compression
+            | EnvelopeError::UnexpectedEnd
+            | EnvelopeError::Truncated
+            | EnvelopeError::Body(_),
+        ) => request_failure_code(error),
+        #[cfg(feature = "json")]
+        CallError::Json(super::JsonError::Decode(_)) => Some(Code::InvalidArgument),
+        _ => None,
+    }
+}
+
+/// Caller-owned request and response storage for a streaming handler.
 pub struct ServerBuffers<'a, 'receive> {
     /// Storage for the request message view.
     pub receive: &'receive mut [u8],
@@ -373,11 +470,11 @@ impl RequestError {
     /// # Errors
     ///
     /// Returns a local header budget or transport failure.
-    pub async fn respond<T: ServerTransport>(
+    pub async fn respond<T: ResponseTransport>(
         &self,
         transport: &mut T,
         limits: &Limits,
-    ) -> Result<(), CallError<<T as BodyRead>::Error>> {
+    ) -> Result<(), CallError<T::Error>> {
         let (status, code) = match self {
             Self::Method => (405, None),
             Self::Procedure => (404, Some(Code::Unimplemented)),
@@ -402,7 +499,10 @@ impl RequestError {
         limits
             .check_headers(head.headers())
             .map_err(ProtocolError::from)?;
-        transport.start(head).await.map_err(BodyError::Transport)?;
+        transport
+            .start_response(head)
+            .await
+            .map_err(BodyError::Transport)?;
         Ok(write_body(transport, &body).await?)
     }
 }
@@ -447,6 +547,25 @@ pub trait ServerTransport: BodyRead + BodyWrite<Error = <Self as BodyRead>::Erro
     ) -> Result<(), TransportError<<Self as BodyRead>::Error>>;
 }
 
+/// Sends a streaming HTTP response independently of the request body.
+#[allow(async_fn_in_trait)]
+pub trait ResponseTransport: BodyWrite {
+    /// Start the HTTP response with the supplied status and headers.
+    async fn start_response(
+        &mut self,
+        head: ResponseHead<'_>,
+    ) -> Result<(), TransportError<Self::Error>>;
+}
+
+impl<T: ServerTransport> ResponseTransport for T {
+    async fn start_response(
+        &mut self,
+        head: ResponseHead<'_>,
+    ) -> Result<(), TransportError<<Self as BodyWrite>::Error>> {
+        self.start(head).await
+    }
+}
+
 enum HeadState {
     Unsent,
     Interrupted,
@@ -465,17 +584,14 @@ pub struct ResponseWriter<'a, M, T> {
     writer: EnvelopeWriter,
 }
 
-impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
+impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
     /// Send leading metadata before the first response message.
     ///
     /// # Errors
     ///
     /// Returns an error if the head has already started, is over budget,
     /// or cannot be sent.
-    pub async fn start(
-        &mut self,
-        metadata: &Metadata,
-    ) -> Result<(), CallError<<T as BodyRead>::Error>> {
+    pub async fn start(&mut self, metadata: &Metadata) -> Result<(), CallError<T::Error>> {
         if !matches!(self.head, HeadState::Unsent) {
             return Err(ProtocolError::ResponseState.into());
         }
@@ -490,7 +606,7 @@ impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
             .map_err(ProtocolError::from)?;
         self.head = HeadState::Interrupted;
         self.transport
-            .start(head)
+            .start_response(head)
             .await
             .map_err(BodyError::Transport)?;
         self.head = HeadState::Sent;
@@ -502,7 +618,7 @@ impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
     /// # Errors
     ///
     /// Returns an error for a codec, wire limit, or I/O failure.
-    pub async fn send(&mut self, message: &M) -> Result<(), CallError<<T as BodyRead>::Error>> {
+    pub async fn send(&mut self, message: &M) -> Result<(), CallError<T::Error>> {
         let written = self.codec.encode(
             message,
             self.send,
@@ -516,7 +632,7 @@ impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
             .await?)
     }
 
-    async fn ensure_started(&mut self) -> Result<(), CallError<<T as BodyRead>::Error>> {
+    async fn ensure_started(&mut self) -> Result<(), CallError<T::Error>> {
         match self.head {
             HeadState::Unsent => self.start(&Metadata::default()).await,
             HeadState::Interrupted => Err(ProtocolError::ResponseState.into()),
@@ -524,7 +640,7 @@ impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
         }
     }
 
-    async fn finish(mut self, end: &EndStream) -> Result<(), CallError<<T as BodyRead>::Error>> {
+    async fn finish(mut self, end: &EndStream) -> Result<(), CallError<T::Error>> {
         self.ensure_started().await?;
         Ok(self
             .writer

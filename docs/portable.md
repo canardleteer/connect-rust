@@ -1,6 +1,6 @@
 # Portable Connect RPC
 
-`connectrpc-portable` provides unary Connect POST clients and servers for
+`connectrpc-portable` provides Connect POST clients and servers for
 Rust 1.100 targets with `core` and `alloc`. It uses identity encoding and
 supports binary protobuf and optional message ProtoJSON. The HTTP adapter
 supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
@@ -9,8 +9,9 @@ serve a call in one task with a handler that borrows local state.
 The default `unary` feature enables the generated client and server APIs.
 The independent `streaming` feature enables Connect envelope framing and
 server-streaming and client-streaming clients and servers.
-With both disabled the crate exposes binary codecs, scratch storage,
-limits, and status types. The `json` feature adds ProtoJSON message support.
+`bidirectional` enables split request and response streams and pulls in
+`streaming`. A build without RPC features exposes binary codecs, scratch
+storage, limits, and status types. The `json` feature adds ProtoJSON message support.
 Connect status bodies and terminal responses use JSON in all profiles.
 The portable HTTP profile uses POST and identity encoding. GET,
 TLS setup, gRPC, and gRPC-Web are outside the portable API.
@@ -224,5 +225,45 @@ in the terminal.
 | An upload has a pending read or write when canceled | Drop the exchange to release its source and borrowed storage. The adapter retires or cleans up the affected transport. |
 | A successful upload reply contains zero or multiple messages | The call returns `CallError::ResponseCount` and releases the response reader. |
 
-Portable streaming qualification covers server and client streaming over
-HTTP/1.1. Bidirectional HTTP/2 has a separate qualification gate.
+## Bidirectional procedures
+
+Select `Config::portable_bidirectional_feature("bidirectional")` or pass
+`portable_bidirectional_feature=bidirectional` to the Connect plugin.
+Forward that consumer feature to `connectrpc-portable/bidirectional`.
+The generator emits `EchoBidirectionalClient`, `EchoBidirectionalServer`,
+and an `EchoBidirectional` handler trait for a service named `Echo`.
+The HTTP/2 engine lives in the application adapter.
+
+Open a generated method to get a `Sender` and a `Receiver`. Opening sends
+the request headers with the request body still open. Supply a send slice
+and `buffa::SizeCache` to each `Sender::send` and a separate receive slice
+to `Receiver::next`. You can drive the halves concurrently or alternate
+sends with receives. `Sender::half_close` completes HTTP request framing
+and leaves the response readable. `Receiver::receive_head` can wait for
+leading metadata before reading a message. `next` reports the terminal
+outcome after the final envelope and HTTP end-of-body.
+
+On the server, implement `BodyRead` for the request half and
+`ResponseTransport` for the response half. Pass both halves to the generated
+`dispatch` method. The handler can poll `RequestStream::next` and
+`ResponseWriter::send` independently and returns the `EndStream` metadata
+and status. The adapter applies the request deadline and handles unread
+request bytes if the response finishes early.
+
+The client adapter's `ResetStream` implementation must wake the other
+half and release unread or unsent data when the runtime cancels a stream.
+It must tolerate a reset requested by each half. After a reset, the adapter
+can keep unrelated streams and a healthy connection in use.
+
+| Bidirectional trigger | Result and cleanup |
+| --- | --- |
+| Outgoing message exceeds its wire or scratch limit | `Sender::send` returns a codec or capacity error before starting that message. Caller storage is reusable and another message can be sent. |
+| Peer sends an oversized or malformed envelope, protobuf, or JSON | The receiver returns a framing, decode, or parse error. The client resets that stream and releases reply storage. A server can send a terminal status after a request error if its response writer is still usable. |
+| Unsupported media or encoding | The server uses `RequestError::respond` to send the HTTP rejection. A client rejects an invalid response head and resets the exchange. |
+| Request timeout or cancel | The adapter enforces the deadline. Dropping a pending client send or receive resets the stream immediately through the adapter and releases the pending operation's scratch borrow. |
+| Connection loss or partial body | The adapter reports an I/O or truncation error. The failed half is closed. A dead connection requires a new connection. |
+| Terminal envelope is missing, invalid, or followed by extra body bytes | The client receives `MissingEnd`, `EndStream`, or `AfterEnd` and resets that stream. |
+| Complete terminal response with a peer error | `next` returns the remote status and retains the leading and terminal metadata. The adapter may reuse the connection after stream cleanup. |
+
+Portable qualification covers server and client streaming over HTTP/1.1
+and bidirectional streaming over cleartext HTTP/2.

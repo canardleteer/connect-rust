@@ -15,6 +15,7 @@ resolver = "2"
 default = ["unary"]
 unary = ["dep:base64"]
 streaming = ["dep:base64"]
+bidirectional = ["streaming"]
 json = ["buffa/json"]
 
 [dependencies]

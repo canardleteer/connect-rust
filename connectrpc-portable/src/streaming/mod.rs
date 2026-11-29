@@ -8,6 +8,9 @@ mod end_stream;
 mod server;
 mod upload;
 
+#[cfg(feature = "bidirectional")]
+pub mod bidirectional;
+
 #[cfg(feature = "json")]
 pub use crate::codec::JsonError;
 pub use crate::{
@@ -17,8 +20,8 @@ pub use crate::{
 pub use client::{Client, ClientTransport, ResponseHead, ServerStream, WireRequest};
 pub use end_stream::{EndStream, EndStreamError};
 pub use server::{
-    Request, RequestError, RequestStream, ResponseHead as WireResponseHead, ResponseWriter,
-    ServerBuffers, ServerTransport,
+    Request, RequestError, RequestStream, ResponseHead as WireResponseHead, ResponseTransport,
+    ResponseWriter, ServerBuffers, ServerTransport,
 };
 pub use upload::{
     ClientStreamTransport, ConnectionDisposition, RequestBody, RequestCompletion, RequestSource,
@@ -190,6 +193,10 @@ pub enum EnvelopeError<E> {
     /// A further data envelope arrived when the response terminal was expected.
     #[error("expected a Connect end-stream envelope after the response message")]
     ExpectedEnd,
+    /// More HTTP body bytes followed the terminal response envelope.
+    #[cfg(feature = "bidirectional")]
+    #[error("extra bytes after the Connect end-stream envelope")]
+    AfterEnd,
     /// The terminal response failed to encode or decode.
     #[error(transparent)]
     EndStream(#[from] EndStreamError),

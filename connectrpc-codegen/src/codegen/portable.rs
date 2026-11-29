@@ -16,6 +16,10 @@ pub(super) fn is_streaming(method: &MethodDescriptorProto) -> bool {
     method.client_streaming.unwrap_or(false) != method.server_streaming.unwrap_or(false)
 }
 
+pub(super) fn is_bidirectional(method: &MethodDescriptorProto) -> bool {
+    method.client_streaming.unwrap_or(false) && method.server_streaming.unwrap_or(false)
+}
+
 fn method_descriptor(
     gate: &TokenStream,
     declaration: TokenStream,
@@ -60,6 +64,8 @@ pub(super) fn generate_file(
         let idents = ServiceIdents::new(name);
         check_module_collisions(file, &full_name, service, &idents, batch)?;
         let streaming = generate_streaming(service, package, &full_name, resolver, &idents, batch)?;
+        let bidirectional =
+            generate_bidirectional(service, package, &full_name, resolver, &idents, batch)?;
         let ServiceIdents {
             trait_name,
             client_name,
@@ -178,6 +184,7 @@ pub(super) fn generate_file(
             }
 
             #streaming
+            #bidirectional
         });
     }
     Ok(output)
@@ -346,6 +353,136 @@ fn generate_streaming(
         #client_gate
         impl<T: #stream::ClientStreamTransport> #client_name<T> {
             #uploads
+        }
+    })
+}
+
+fn generate_bidirectional(
+    service: &super::ServiceDescriptorProto,
+    package: &str,
+    full_name: &str,
+    resolver: &TypeResolver<'_>,
+    idents: &ServiceIdents,
+    batch: &BatchState,
+) -> Result<TokenStream> {
+    let Some(feature) = &batch.portable_bidirectional_feature else {
+        return Ok(TokenStream::new());
+    };
+    let gate = quote! { #[cfg(feature = #feature)] };
+    let stream = quote! { ::connectrpc_portable::streaming };
+    let bidi = quote! { ::connectrpc_portable::streaming::bidirectional };
+    let body_read = quote! { ::connectrpc_portable::transport::BodyRead };
+    let trait_name = &idents.bidirectional_trait_name;
+    let server_name = &idents.bidirectional_server_name;
+    let client_name = &idents.bidirectional_client_name;
+    let mut descriptors = TokenStream::new();
+    let mut handlers = TokenStream::new();
+    let mut calls = TokenStream::new();
+    let mut dispatch = TokenStream::new();
+    for method in service
+        .method
+        .iter()
+        .filter(|method| is_bidirectional(method))
+    {
+        let name = method.name.as_deref().unwrap_or("");
+        let method_ident = make_field_ident(&name.to_snake_case());
+        let descriptor = method_spec_const_ident(service, name);
+        let path = format!("/{full_name}/{name}");
+        let input = resolver.rust_type(method.input_type.as_deref().unwrap_or(""), package)?;
+        let output = resolver.rust_type(method.output_type.as_deref().unwrap_or(""), package)?;
+        descriptors.extend(method_descriptor(
+            &gate,
+            quote! {
+                /// Procedure path and message types.
+                pub const #descriptor: #stream::Method<#input, #output>
+            },
+            quote! { #stream::Method::new(#path) },
+            batch.portable_json_feature.as_deref(),
+        ));
+        handlers.extend(quote! {
+            /// Independently read requests and write responses.
+            async fn #method_ident<__Reader, __Writer>(
+                &self,
+                context: &#stream::Request<'_>,
+                requests: &mut #stream::RequestStream<'_, #input, __Reader>,
+                responses: &mut #stream::ResponseWriter<'_, #output, __Writer>,
+            ) -> ::core::result::Result<#stream::EndStream, #stream::CallError<__Reader::Error>>
+            where
+                __Reader: #body_read,
+                __Writer: #stream::ResponseTransport<Error = __Reader::Error>;
+        });
+        calls.extend(quote! {
+            /// Open a call and return independently pollable send and receive halves.
+            pub async fn #method_ident<'call>(
+                &'call self,
+                options: #stream::CallOptions<'_>,
+            ) -> ::core::result::Result<
+                #bidi::Halves<'call, #input, #output, T>,
+                #stream::CallError<T::Error>,
+            > {
+                self.0.bidirectional(&#descriptor, options).await
+            }
+        });
+        dispatch.extend(quote! {
+            #path => request.handle_bidirectional(
+                &#descriptor, bodies, buffers,
+                async |requests, responses| {
+                    #trait_name::#method_ident(&self.0, request, requests, responses).await
+                },
+            ).await,
+        });
+    }
+    if descriptors.is_empty() {
+        return Ok(TokenStream::new());
+    }
+    let client_gate = client_gate(batch);
+    Ok(quote! {
+        #descriptors
+
+        #gate
+        /// Portable handlers for this service's bidirectional procedures.
+        #[allow(async_fn_in_trait)]
+        pub trait #trait_name {
+            #handlers
+        }
+
+        #gate
+        /// Statically dispatched bidirectional service.
+        pub struct #server_name<S>(pub S);
+
+        #gate
+        impl<S: #trait_name> #server_name<S> {
+            /// Dispatch a validated bidirectional request using separate body halves.
+            ///
+            /// # Errors
+            ///
+            /// Returns a local codec, protocol, storage, or transport failure.
+            pub async fn dispatch<__Reader, __Writer>(
+                &self,
+                request: &#stream::Request<'_>,
+                bodies: (&mut __Reader, &mut __Writer),
+                buffers: #stream::ServerBuffers<'_, '_>,
+            ) -> ::core::result::Result<(), #stream::CallError<__Reader::Error>>
+            where
+                __Reader: #body_read,
+                __Writer: #stream::ResponseTransport<Error = __Reader::Error>,
+            {
+                match request.path() {
+                    #dispatch
+                    _ => #stream::RequestError::Procedure.respond(bodies.1, request.limits()).await,
+                }
+            }
+        }
+
+        #gate
+        #client_gate
+        /// Typed portable bidirectional client.
+        pub struct #client_name<T>(pub #stream::Client<T>);
+
+        #gate
+        #client_gate
+        impl<T: #bidi::ClientTransport> #client_name<T> {
+            #calls
         }
     })
 }

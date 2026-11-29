@@ -21,8 +21,8 @@ pub trait RequestSource<M> {
     async fn next(&mut self) -> Result<Option<M>, Status>;
 }
 
-/// The streaming POST head for a client-streaming request.
-pub struct UploadRequest<'a>(WireRequest<'a>);
+/// The streaming POST head for a client-streaming or bidirectional request.
+pub struct UploadRequest<'a>(pub(super) WireRequest<'a>);
 
 impl UploadRequest<'_> {
     /// Request target relative to the adapter's authority.

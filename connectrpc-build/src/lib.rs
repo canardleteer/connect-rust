@@ -126,6 +126,15 @@ impl Config {
         self
     }
 
+    /// Generate portable bidirectional bindings behind a consumer Cargo feature.
+    ///
+    /// Forward this feature to `connectrpc-portable/bidirectional`.
+    #[must_use]
+    pub fn portable_bidirectional_feature(mut self, feature: impl Into<String>) -> Self {
+        self.options.portable_bidirectional_feature = Some(feature.into());
+        self
+    }
+
     /// Add `.proto` files to compile.
     #[must_use]
     pub fn files(mut self, files: &[impl AsRef<Path>]) -> Self {

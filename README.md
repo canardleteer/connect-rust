@@ -26,7 +26,7 @@ connectrpc provides:
 - **`connectrpc`** — A Tower-based runtime library implementing the Connect protocol
 - **`protoc-gen-connect-rust`** — A `protoc` plugin that generates service traits, clients, and message types
 - **`connectrpc-build`** — `build.rs` integration for generating code at build time
-- **`connectrpc-portable`** — A `no_std` unary Connect runtime with caller-provided buffers and optional ProtoJSON. [Portable guide](docs/portable.md)
+- **`connectrpc-portable`** — A `no_std` Connect runtime with caller-provided buffers, separately gated streaming APIs, and optional ProtoJSON. [Portable guide](docs/portable.md)
 - **`connectrpc-health`** — The standard `grpc.health.v1.Health` service, for `grpc_health_probe` / kubelet gRPC probes / service-mesh health checks
 - **`connectrpc-reflection`** — The standard gRPC server reflection service (`grpc.reflection.v1` + `v1alpha`), so `grpcurl`, `buf curl`, Postman, and `grpcui` can discover and call your services
 - **`connectrpc-types`** — Shared `google.rpc` message types: `Status`, `Code`, and the standard error details (`BadRequest`, `ErrorInfo`, `RetryInfo`, …) to attach to a `ConnectError`

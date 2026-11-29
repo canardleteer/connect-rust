@@ -99,6 +99,7 @@ jobs:
           workspaces: connectrpc-portable
       - run: cargo test --locked --no-default-features
       - run: cargo test --locked --no-default-features --features streaming
+      - run: cargo test --locked --no-default-features --features bidirectional
       - run: cargo test --locked --all-features
       - name: Check portable feature combinations on bare metal
         run: |
@@ -107,6 +108,7 @@ jobs:
             cargo check --locked --target "$target" --features unary
             cargo check --locked --target "$target" --features unary,json
             cargo check --locked --target "$target" --no-default-features --features streaming
+            cargo check --locked --target "$target" --no-default-features --features bidirectional,json
           done
 
   clippy:

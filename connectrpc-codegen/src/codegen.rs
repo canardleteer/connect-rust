@@ -57,6 +57,8 @@ pub struct Options {
     pub portable_unary_feature: Option<String>,
     /// Consumer Cargo feature that enables portable streaming bindings.
     pub portable_streaming_feature: Option<String>,
+    /// Consumer Cargo feature that enables portable bidirectional bindings.
+    pub portable_bidirectional_feature: Option<String>,
 
     /// The underlying buffa-codegen configuration. Set any
     /// [`CodeGenConfig`] field directly here; connectrpc passes it through
@@ -161,6 +163,7 @@ impl Default for Options {
             portable_json_feature: None,
             portable_unary_feature: None,
             portable_streaming_feature: None,
+            portable_bidirectional_feature: None,
             buffa,
             gate_client_feature: false,
             client_feature_name: "client".into(),
@@ -221,6 +224,10 @@ fn emit_service_files(
             "portable_streaming_feature",
             &options.portable_streaming_feature,
         ),
+        (
+            "portable_bidirectional_feature",
+            &options.portable_bidirectional_feature,
+        ),
     ] {
         let Some(feature) = feature else {
             continue;
@@ -247,6 +254,7 @@ fn emit_service_files(
         portable_json_feature: options.portable_json_feature.clone(),
         portable_unary_feature: options.portable_unary_feature.clone(),
         portable_streaming_feature: options.portable_streaming_feature.clone(),
+        portable_bidirectional_feature: options.portable_bidirectional_feature.clone(),
         colliding_aliases: collect_alias_collisions(proto_file, file_to_generate),
         root_types: buffa_root_types(proto_file, file_to_generate, resolver),
         gate_client_feature: options.gate_client_feature,
@@ -656,6 +664,8 @@ pub fn generate_services(
 /// - `portable_unary_feature=<name>` — gate portable unary bindings.
 /// - `portable_streaming_feature=<name>` — emit portable streaming bindings
 ///   under the named consumer Cargo feature.
+/// - `portable_bidirectional_feature=<name>` — emit portable bidirectional
+///   bindings under the named consumer Cargo feature.
 /// - `gate_client_feature=<name>` — same gate, but use `<name>` as the
 ///   Cargo feature instead of `client`.
 /// - `encodable_impls=all_messages` — emit the `::connectrpc::Encodable`
@@ -764,6 +774,8 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                 options.portable_unary_feature = Some(value.trim().into());
             } else if let Some(value) = opt.strip_prefix("portable_streaming_feature=") {
                 options.portable_streaming_feature = Some(value.trim().into());
+            } else if let Some(value) = opt.strip_prefix("portable_bidirectional_feature=") {
+                options.portable_bidirectional_feature = Some(value.trim().into());
             } else if let Some(value) = opt.strip_prefix("encodable_impls=") {
                 match value.trim() {
                     "all_messages" => options.encodable_impls = EncodableImpls::AllMessages,
@@ -794,6 +806,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                              buffa_module=<rust_path>, extern_path=<proto>=<rust>, \
                              profile=<hosted|portable>, portable_json_feature=<name>, \
                              portable_unary_feature=<name>, portable_streaming_feature=<name>, \
+                             portable_bidirectional_feature=<name>, \
                              encodable_impls=<all_messages|outputs>, \
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
@@ -1038,6 +1051,7 @@ struct BatchState {
     portable_json_feature: Option<String>,
     portable_unary_feature: Option<String>,
     portable_streaming_feature: Option<String>,
+    portable_bidirectional_feature: Option<String>,
     /// Proto FQNs of output types whose `Encodable<M>` view impls have
     /// already been emitted (global; impls are not module-scoped).
     encodable_seen: std::collections::BTreeSet<String>,
@@ -1597,6 +1611,9 @@ struct ServiceIdents {
     streaming_trait_name: Ident,
     streaming_client_name: Ident,
     streaming_server_name: Ident,
+    bidirectional_trait_name: Ident,
+    bidirectional_client_name: Ident,
+    bidirectional_server_name: Ident,
     service_name_const: Ident,
 }
 
@@ -1621,6 +1638,9 @@ impl ServiceIdents {
             streaming_trait_name: format_ident!("{}Streaming", service_upper),
             streaming_client_name: format_ident!("{}StreamingClient", service_upper),
             streaming_server_name: format_ident!("{}StreamingServer", service_upper),
+            bidirectional_trait_name: format_ident!("{}Bidirectional", service_upper),
+            bidirectional_client_name: format_ident!("{}BidirectionalClient", service_upper),
+            bidirectional_server_name: format_ident!("{}BidirectionalServer", service_upper),
             service_name_const: format_ident!(
                 "{}_SERVICE_NAME",
                 service_name.to_snake_case().to_uppercase()
@@ -1646,6 +1666,14 @@ impl ServiceIdents {
             &self.streaming_trait_name,
             &self.streaming_client_name,
             &self.streaming_server_name,
+        ]
+    }
+
+    fn bidirectional_types(&self) -> [&Ident; 3] {
+        [
+            &self.bidirectional_trait_name,
+            &self.bidirectional_client_name,
+            &self.bidirectional_server_name,
         ]
     }
 }
@@ -1684,6 +1712,8 @@ fn check_module_collisions(
     let profile = batch.profile;
     let emit_streaming = batch.portable_streaming_feature.is_some()
         && service.method.iter().any(portable::is_streaming);
+    let emit_bidirectional = batch.portable_bidirectional_feature.is_some()
+        && service.method.iter().any(portable::is_bidirectional);
     let types = idents
         .types()
         .filter(|ident| {
@@ -1693,6 +1723,12 @@ fn check_module_collisions(
         .chain(
             emit_streaming
                 .then(|| idents.streaming_types())
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            emit_bidirectional
+                .then(|| idents.bidirectional_types())
                 .into_iter()
                 .flatten(),
         );
@@ -1724,6 +1760,7 @@ fn check_module_collisions(
             profile == Profile::Hosted
                 || portable::is_unary(method)
                 || (emit_streaming && portable::is_streaming(method))
+                || (emit_bidirectional && portable::is_bidirectional(method))
         })
         .map(|m| {
             let method_name = m.name.as_deref().unwrap_or("");
@@ -2965,6 +3002,24 @@ mod tests {
         assert!(code.contains("pub struct PingServiceStreamingClient"));
         assert!(!code.contains("/fixture.nested.PingService/Talk"));
         assert!(!code.contains("::std::"));
+
+        let mut request = request;
+        request
+            .parameter
+            .as_mut()
+            .unwrap()
+            .push_str(",portable_bidirectional_feature=endpoint-duplex,portable_json_feature=json");
+        let with_duplex = generate(&request).unwrap();
+        let code = with_duplex.file[0].content.as_ref().unwrap();
+        assert!(code.contains("#[cfg(feature = \"endpoint-duplex\")]"));
+        assert!(code.contains("pub struct PingServiceBidirectionalClient"));
+        assert!(code.contains("pub struct PingServiceBidirectionalServer"));
+        assert!(code.contains("/fixture.nested.PingService/Talk"));
+        assert!(code.contains("::streaming::bidirectional::Halves"));
+        let compact: String = code.split_whitespace().collect();
+        assert!(compact.contains("request.handle_bidirectional"));
+        assert!(code.contains(".with_json()"));
+        assert!(!code.contains("::std::"));
     }
 
     #[test]
@@ -3000,6 +3055,8 @@ mod tests {
             "buffa_module=crate::proto,profile=portable,encodable_impls=all_messages",
             "buffa_module=crate::proto,portable_json_feature=wire-json",
             "buffa_module=crate::proto,profile=portable,portable_json_feature=invalid/name",
+            "buffa_module=crate::proto,portable_bidirectional_feature=duplex",
+            "buffa_module=crate::proto,profile=portable,portable_bidirectional_feature=invalid/name",
         ] {
             assert!(generate(&request(parameter)).is_err());
         }

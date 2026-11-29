@@ -262,6 +262,11 @@ impl<M, R> ServerStream<'_, M, R> {
         self.body
     }
 
+    #[cfg(feature = "bidirectional")]
+    pub(super) fn body_mut(&mut self) -> &mut R {
+        &mut self.body
+    }
+
     pub(super) fn into_parts(self) -> (R, u16, ReplyMetadata) {
         (
             self.body,
