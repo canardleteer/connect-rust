@@ -3,12 +3,15 @@
 //! Firmware supplies the global allocator used by Buffa and Connect error
 //! JSON. The `json` Cargo feature controls ProtoJSON for RPC messages.
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 
+pub mod binary;
 mod limits;
+mod scratch;
 mod status;
 
 pub use limits::Limits;
+pub use scratch::{Scratch, ScratchError};
 pub use status::{Code, ErrorDetail, Status};

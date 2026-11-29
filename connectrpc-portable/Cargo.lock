@@ -26,6 +26,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "buffa-types"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b15b05c8418f1e200e406e5b19df97400dffa833e2450e4392c506896cbc97ac"
+dependencies = [
+ "buffa",
+ "bytes",
+ "thiserror",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -36,8 +47,11 @@ name = "connectrpc-portable"
 version = "0.9.0"
 dependencies = [
  "buffa",
+ "buffa-types",
+ "bytes",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
