@@ -17,6 +17,8 @@ mod status;
 mod timeout;
 #[cfg(feature = "unary")]
 pub mod transport;
+#[cfg(feature = "unary")]
+pub mod unary;
 
 pub use limits::Limits;
 #[cfg(feature = "unary")]
