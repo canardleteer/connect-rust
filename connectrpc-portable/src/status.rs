@@ -109,7 +109,7 @@ impl Status {
         }
     }
 
-    #[cfg(feature = "unary")]
+    #[cfg(any(feature = "unary", feature = "streaming"))]
     pub(crate) fn from_wire(body: &[u8], fallback: Code) -> Self {
         serde_json::from_slice::<WireStatus>(body)
             .map(|received| received.with_fallback(fallback))

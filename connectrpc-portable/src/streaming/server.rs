@@ -1,0 +1,383 @@
+use alloc::{string::String, string::ToString};
+use core::ops::AsyncFnOnce;
+
+use buffa::{DecodeError, HasMessageView, Message, SizeCache};
+
+use super::{
+    CallError, Codec, Decoded, Direction, EndStream, EnvelopeError, EnvelopeReader, EnvelopeWriter,
+    Frame, MessageCodec, Method, ProtocolError,
+};
+use crate::{
+    Code, Header, Limits, Metadata, MetadataError, Status, Timeout,
+    metadata::reserved,
+    protocol::{JSON, check_encoding, check_path, header, request_timeout},
+    transport::{BodyError, BodyRead, BodyWrite, TransportError, write_body},
+};
+
+/// A streaming POST with validated headers and an optional deadline.
+pub struct Request<'a> {
+    path: String,
+    headers: Metadata,
+    codec: Codec,
+    timeout: Option<Timeout>,
+    limits: &'a Limits,
+}
+
+impl<'a> Request<'a> {
+    /// Validate a streaming request head and retain its application metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an HTTP method, media, metadata, timeout syntax, or other
+    /// header failure before reading a message.
+    pub fn prepare(
+        method: &str,
+        path: &str,
+        headers: &[Header<'_>],
+        limits: &'a Limits,
+    ) -> Result<Self, RequestError> {
+        if method != "POST" {
+            return Err(RequestError::Method);
+        }
+        check_path(path)?;
+        limits
+            .check_headers(headers.iter().copied())
+            .map_err(ProtocolError::from)?;
+        let codec = Codec::from_stream_content_type(header(headers, "content-type")?)?;
+        check_encoding(headers, "content-encoding")?;
+        check_encoding(headers, "connect-content-encoding")?;
+        let timeout = request_timeout(headers)?;
+        let mut metadata = Metadata::default();
+        for field in headers.iter().filter(|field| !reserved(field.name)) {
+            let value = core::str::from_utf8(field.value)
+                .map_err(|_| ProtocolError::Metadata(MetadataError::Invalid))?;
+            metadata
+                .append(field.name, value)
+                .map_err(ProtocolError::from)?;
+        }
+        Ok(Self {
+            path: path.into(),
+            headers: metadata,
+            codec,
+            timeout,
+            limits,
+        })
+    }
+
+    /// The case-sensitive procedure path.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Custom request headers.
+    pub const fn metadata(&self) -> &Metadata {
+        &self.headers
+    }
+
+    /// The timeout budget the adapter applies to I/O and the handler.
+    pub const fn timeout(&self) -> Option<Timeout> {
+        self.timeout
+    }
+
+    /// The codec of the request and successful response.
+    pub const fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    /// The endpoint limits from request preparation.
+    pub const fn limits(&self) -> &'a Limits {
+        self.limits
+    }
+
+    /// Read and dispatch one server-streaming request in the adapter's task.
+    ///
+    /// Each response is written and flushed when its handler sends it. The
+    /// handler returns the terminal outcome and may borrow application state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local response, codec, or transport failure. Wire errors
+    /// that can be reported to the peer are sent as terminal statuses.
+    pub async fn handle<'body, In, Out, T>(
+        &self,
+        method: &Method<In, Out>,
+        transport: &mut T,
+        buffers: ServerBuffers<'_, 'body>,
+        handler: impl AsyncFnOnce(
+            Decoded<'body, In>,
+            &mut ResponseWriter<'_, Out, T>,
+        ) -> Result<EndStream, CallError<<T as BodyRead>::Error>>,
+    ) -> Result<(), CallError<<T as BodyRead>::Error>>
+    where
+        In: HasMessageView,
+        Out: Message,
+        T: ServerTransport,
+    {
+        #[cfg(feature = "json")]
+        if self.codec == Codec::Json && method.json_request.is_none() {
+            return RequestError::Protocol(ProtocolError::ContentType)
+                .respond(transport, self.limits)
+                .await;
+        }
+        let deadline_elapsed = self
+            .timeout
+            .is_some_and(|timeout| timeout.duration().is_zero());
+        let input = if deadline_elapsed {
+            None
+        } else {
+            Some(self.read_one(method, transport, buffers.receive).await)
+        };
+        let mut response = ResponseWriter {
+            transport,
+            limits: self.limits,
+            codec: method.response_codec(self.codec),
+            send: buffers.send,
+            cache: buffers.size_cache,
+            head: HeadState::Unsent,
+            writer: EnvelopeWriter::new(Direction::Response),
+        };
+        let end = match input {
+            None => EndStream {
+                error: Some(Status::new(Code::DeadlineExceeded)),
+                ..EndStream::default()
+            },
+            Some(Ok(message)) => handler(message, &mut response).await?,
+            Some(Err(error)) => {
+                let Some(code) = request_failure_code(&error) else {
+                    return Err(error);
+                };
+                let mut status = Status::new(code);
+                status.message = Some(error.to_string());
+                EndStream {
+                    error: Some(status),
+                    ..EndStream::default()
+                }
+            }
+        };
+        response.finish(&end).await
+    }
+
+    async fn read_one<'body, In: HasMessageView, Out, R: BodyRead>(
+        &self,
+        method: &Method<In, Out>,
+        reader: &mut R,
+        storage: &'body mut [u8],
+    ) -> Result<Decoded<'body, In>, CallError<R::Error>> {
+        let mut envelope = EnvelopeReader::new(Direction::Request);
+        let Some(Frame::Message(payload)) = envelope.next(reader, storage, self.limits).await?
+        else {
+            return Err(CallError::RequestCount);
+        };
+        let trailing = reader.read(&mut [0]).await.map_err(BodyError::Transport)?;
+        if trailing != 0 {
+            return Err(CallError::RequestCount);
+        }
+        method
+            .request_codec(self.codec)
+            .decode(payload, self.limits)
+    }
+}
+
+fn request_failure_code<E>(error: &CallError<E>) -> Option<Code> {
+    match error {
+        CallError::Envelope(EnvelopeError::Body(BodyError::Transport(_)))
+        | CallError::Body(BodyError::Transport(_)) => None,
+        CallError::Envelope(EnvelopeError::Body(
+            BodyError::Limit(_) | BodyError::OutputTooSmall(_),
+        ))
+        | CallError::Decode(
+            DecodeError::MessageTooLarge
+            | DecodeError::RecursionLimitExceeded
+            | DecodeError::ElementMemoryLimitExceeded
+            | DecodeError::UnknownFieldLimitExceeded,
+        ) => Some(Code::ResourceExhausted),
+        CallError::RequestCount => Some(Code::Unimplemented),
+        CallError::Envelope(EnvelopeError::Compression) => Some(Code::Internal),
+        _ => Some(Code::InvalidArgument),
+    }
+}
+
+/// Caller-owned request and response storage for server streaming.
+pub struct ServerBuffers<'a, 'receive> {
+    /// Storage for the request message view.
+    pub receive: &'receive mut [u8],
+    /// Reusable storage for each response message and the terminal JSON.
+    pub send: &'a mut [u8],
+    /// Reusable response sizing cache.
+    pub size_cache: &'a mut SizeCache,
+}
+
+/// Rejection before a streaming procedure is dispatched.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RequestError {
+    /// The HTTP method was unsupported.
+    #[error("streaming Connect requires POST")]
+    Method,
+    /// The procedure path is unknown.
+    #[error("Connect procedure is not implemented")]
+    Procedure,
+    /// The HTTP request head was invalid.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+}
+
+impl RequestError {
+    /// Send a pre-dispatch rejection and finish its HTTP response body.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local header budget or transport failure.
+    pub async fn respond<T: ServerTransport>(
+        &self,
+        transport: &mut T,
+        limits: &Limits,
+    ) -> Result<(), CallError<<T as BodyRead>::Error>> {
+        let (status, code) = match self {
+            Self::Method => (405, None),
+            Self::Procedure => (404, Some(Code::Unimplemented)),
+            Self::Protocol(ProtocolError::ContentType) => (415, None),
+            Self::Protocol(ProtocolError::Encoding) => (501, Some(Code::Unimplemented)),
+            Self::Protocol(ProtocolError::Metadata(MetadataError::Limit)) => {
+                (429, Some(Code::ResourceExhausted))
+            }
+            Self::Protocol(_) => (400, Some(Code::InvalidArgument)),
+        };
+        let body = code
+            .and_then(|code| serde_json::to_vec(&Status::new(code)).ok())
+            .filter(|body| body.len() <= limits.max_error_bytes)
+            .unwrap_or_default();
+        let metadata = Metadata::default();
+        let head = ResponseHead {
+            status,
+            media: (!body.is_empty()).then_some(JSON),
+            metadata: &metadata,
+        };
+        limits
+            .check_headers(head.headers())
+            .map_err(ProtocolError::from)?;
+        transport.start(head).await.map_err(BodyError::Transport)?;
+        Ok(write_body(transport, &body).await?)
+    }
+}
+
+/// HTTP response head for the adapter to send.
+pub struct ResponseHead<'a> {
+    /// HTTP status.
+    pub status: u16,
+    media: Option<&'static str>,
+    metadata: &'a Metadata,
+}
+
+impl ResponseHead<'_> {
+    /// All Connect and custom headers for this response.
+    pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
+        self.media
+            .map(|media| Header::new("content-type", media.as_bytes()))
+            .into_iter()
+            .chain(core::iter::once(Header::new(
+                "connect-accept-encoding",
+                b"identity",
+            )))
+            .chain((self.status == 405).then_some(Header::new("allow", b"POST")))
+            .chain(self.metadata.iter())
+    }
+}
+
+/// Adapter I/O for a streaming server call.
+///
+/// Implement read operations for the HTTP request and write operations
+/// for the response. Apply the deadline and connection cleanup from
+/// outside the call future.
+#[allow(async_fn_in_trait)]
+pub trait ServerTransport: BodyRead + BodyWrite<Error = <Self as BodyRead>::Error> {
+    /// Start the HTTP response, sending the supplied status and headers.
+    async fn start(
+        &mut self,
+        head: ResponseHead<'_>,
+    ) -> Result<(), TransportError<<Self as BodyRead>::Error>>;
+}
+
+enum HeadState {
+    Unsent,
+    Interrupted,
+    Sent,
+}
+
+/// Sends a progressive response with caller-provided output storage.
+pub struct ResponseWriter<'a, M, T> {
+    transport: &'a mut T,
+    limits: &'a Limits,
+    codec: MessageCodec<'a, M>,
+    send: &'a mut [u8],
+    cache: &'a mut SizeCache,
+    head: HeadState,
+    writer: EnvelopeWriter,
+}
+
+impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
+    /// Send leading metadata before the first response message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the head has already started, is over budget,
+    /// or cannot be sent.
+    pub async fn start(
+        &mut self,
+        metadata: &Metadata,
+    ) -> Result<(), CallError<<T as BodyRead>::Error>> {
+        if !matches!(self.head, HeadState::Unsent) {
+            return Err(ProtocolError::ResponseState.into());
+        }
+        let head = ResponseHead {
+            status: 200,
+            media: Some(self.codec.codec.stream_content_type()),
+            metadata,
+        };
+        self.limits
+            .check_headers(head.headers())
+            .map_err(ProtocolError::from)?;
+        self.head = HeadState::Interrupted;
+        self.transport
+            .start(head)
+            .await
+            .map_err(BodyError::Transport)?;
+        self.head = HeadState::Sent;
+        Ok(())
+    }
+
+    /// Encode, send and flush one message, waiting for adapter progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a codec, wire limit, or I/O failure.
+    pub async fn send(&mut self, message: &M) -> Result<(), CallError<<T as BodyRead>::Error>> {
+        let written = self.codec.encode(
+            message,
+            self.send,
+            self.limits.max_response_bytes.min(u32::MAX as usize),
+            self.cache,
+        )?;
+        self.ensure_started().await?;
+        Ok(self
+            .writer
+            .message(self.transport, &self.send[..written], self.limits)
+            .await?)
+    }
+
+    async fn ensure_started(&mut self) -> Result<(), CallError<<T as BodyRead>::Error>> {
+        match self.head {
+            HeadState::Unsent => self.start(&Metadata::default()).await,
+            HeadState::Interrupted => Err(ProtocolError::ResponseState.into()),
+            HeadState::Sent => Ok(()),
+        }
+    }
+
+    async fn finish(mut self, end: &EndStream) -> Result<(), CallError<<T as BodyRead>::Error>> {
+        self.ensure_started().await?;
+        Ok(self
+            .writer
+            .finish_response(self.transport, end, self.send, self.limits)
+            .await?)
+    }
+}

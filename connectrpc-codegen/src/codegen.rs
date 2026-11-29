@@ -53,6 +53,10 @@ pub struct Options {
     /// Consumer Cargo feature that attaches ProtoJSON codecs to portable
     /// method descriptors. Enable Buffa's JSON generation for the same builds.
     pub portable_json_feature: Option<String>,
+    /// Optional consumer Cargo feature for the portable unary bindings.
+    pub portable_unary_feature: Option<String>,
+    /// Consumer Cargo feature that enables portable streaming bindings.
+    pub portable_streaming_feature: Option<String>,
 
     /// The underlying buffa-codegen configuration. Set any
     /// [`CodeGenConfig`] field directly here; connectrpc passes it through
@@ -155,6 +159,8 @@ impl Default for Options {
         Self {
             profile: Profile::default(),
             portable_json_feature: None,
+            portable_unary_feature: None,
+            portable_streaming_feature: None,
             buffa,
             gate_client_feature: false,
             client_feature_name: "client".into(),
@@ -208,12 +214,22 @@ fn emit_service_files(
     {
         anyhow::bail!("encodable_impls=all_messages requires the hosted profile");
     }
-    if let Some(feature) = &options.portable_json_feature {
+    for (name, feature) in [
+        ("portable_json_feature", &options.portable_json_feature),
+        ("portable_unary_feature", &options.portable_unary_feature),
+        (
+            "portable_streaming_feature",
+            &options.portable_streaming_feature,
+        ),
+    ] {
+        let Some(feature) = feature else {
+            continue;
+        };
         if options.profile != Profile::Portable {
-            anyhow::bail!("portable_json_feature requires the portable profile");
+            anyhow::bail!("{name} requires the portable profile");
         }
         if !buffa_codegen::FeatureGateNames::is_valid_name(feature) {
-            anyhow::bail!("invalid portable_json_feature name {feature:?}");
+            anyhow::bail!("invalid {name} name {feature:?}");
         }
     }
     let mut out = Vec::new();
@@ -229,6 +245,8 @@ fn emit_service_files(
     let mut batch = BatchState {
         profile: options.profile,
         portable_json_feature: options.portable_json_feature.clone(),
+        portable_unary_feature: options.portable_unary_feature.clone(),
+        portable_streaming_feature: options.portable_streaming_feature.clone(),
         colliding_aliases: collect_alias_collisions(proto_file, file_to_generate),
         root_types: buffa_root_types(proto_file, file_to_generate, resolver),
         gate_client_feature: options.gate_client_feature,
@@ -631,10 +649,13 @@ pub fn generate_services(
 ///   types emitted); accepted for compatibility with the unified path.
 /// - `gate_client_feature` — prefix every emitted `FooClient<T>`
 ///   struct and its `impl` block with `#[cfg(feature = "client")]`.
-/// - `profile=portable` — emit transport-independent unary bindings.
+/// - `profile=portable` — emit transport-independent bindings.
 ///   `profile=hosted` is the default.
 /// - `portable_json_feature=<name>` — attach portable ProtoJSON codecs when
 ///   the consumer enables the named Cargo feature.
+/// - `portable_unary_feature=<name>` — gate portable unary bindings.
+/// - `portable_streaming_feature=<name>` — emit portable streaming bindings
+///   under the named consumer Cargo feature.
 /// - `gate_client_feature=<name>` — same gate, but use `<name>` as the
 ///   Cargo feature instead of `client`.
 /// - `encodable_impls=all_messages` — emit the `::connectrpc::Encodable`
@@ -739,6 +760,10 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                 };
             } else if let Some(value) = opt.strip_prefix("portable_json_feature=") {
                 options.portable_json_feature = Some(value.trim().into());
+            } else if let Some(value) = opt.strip_prefix("portable_unary_feature=") {
+                options.portable_unary_feature = Some(value.trim().into());
+            } else if let Some(value) = opt.strip_prefix("portable_streaming_feature=") {
+                options.portable_streaming_feature = Some(value.trim().into());
             } else if let Some(value) = opt.strip_prefix("encodable_impls=") {
                 match value.trim() {
                     "all_messages" => options.encodable_impls = EncodableImpls::AllMessages,
@@ -768,6 +793,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                             "unknown plugin option: {opt:?}. Supported: \
                              buffa_module=<rust_path>, extern_path=<proto>=<rust>, \
                              profile=<hosted|portable>, portable_json_feature=<name>, \
+                             portable_unary_feature=<name>, portable_streaming_feature=<name>, \
                              encodable_impls=<all_messages|outputs>, \
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
@@ -1010,6 +1036,8 @@ type IdentsByPackage =
 struct BatchState {
     profile: Profile,
     portable_json_feature: Option<String>,
+    portable_unary_feature: Option<String>,
+    portable_streaming_feature: Option<String>,
     /// Proto FQNs of output types whose `Encodable<M>` view impls have
     /// already been emitted (global; impls are not module-scoped).
     encodable_seen: std::collections::BTreeSet<String>,
@@ -1566,6 +1594,9 @@ struct ServiceIdents {
     register_marker_name: Ident,
     client_name: Ident,
     server_name: Ident,
+    streaming_trait_name: Ident,
+    streaming_client_name: Ident,
+    streaming_server_name: Ident,
     service_name_const: Ident,
 }
 
@@ -1587,6 +1618,9 @@ impl ServiceIdents {
             register_marker_name: format_ident!("{}RegisterMarker", service_upper),
             client_name: format_ident!("{}Client", service_upper),
             server_name: format_ident!("{}Server", service_upper),
+            streaming_trait_name: format_ident!("{}Streaming", service_upper),
+            streaming_client_name: format_ident!("{}StreamingClient", service_upper),
+            streaming_server_name: format_ident!("{}StreamingServer", service_upper),
             service_name_const: format_ident!(
                 "{}_SERVICE_NAME",
                 service_name.to_snake_case().to_uppercase()
@@ -1605,6 +1639,14 @@ impl ServiceIdents {
             &self.server_name,
         ]
         .into_iter()
+    }
+
+    fn streaming_types(&self) -> [&Ident; 3] {
+        [
+            &self.streaming_trait_name,
+            &self.streaming_client_name,
+            &self.streaming_server_name,
+        ]
     }
 }
 
@@ -1640,10 +1682,20 @@ fn check_module_collisions(
     let file_name = file.name.as_deref().unwrap_or("");
     let package = file.package.as_deref().unwrap_or("");
     let profile = batch.profile;
-    let types = idents.types().filter(|ident| {
-        profile == Profile::Hosted
-            || (*ident != &idents.ext_trait_name && *ident != &idents.register_marker_name)
-    });
+    let emit_streaming = batch.portable_streaming_feature.is_some()
+        && service.method.iter().any(portable::is_server_streaming);
+    let types = idents
+        .types()
+        .filter(|ident| {
+            profile == Profile::Hosted
+                || (*ident != &idents.ext_trait_name && *ident != &idents.register_marker_name)
+        })
+        .chain(
+            emit_streaming
+                .then(|| idents.streaming_types())
+                .into_iter()
+                .flatten(),
+        );
     if let Some(root_types) = batch.root_types.get(package) {
         for ident in types.clone() {
             if let Some(prev) = root_types.get(&ident.to_string()) {
@@ -1668,7 +1720,11 @@ fn check_module_collisions(
     let method_items = service
         .method
         .iter()
-        .filter(|method| profile == Profile::Hosted || portable::is_unary(method))
+        .filter(|method| {
+            profile == Profile::Hosted
+                || portable::is_unary(method)
+                || (emit_streaming && portable::is_server_streaming(method))
+        })
         .map(|m| {
             let method_name = m.name.as_deref().unwrap_or("");
             (
@@ -1722,6 +1778,7 @@ fn generate_service(
         client_name,
         server_name,
         service_name_const,
+        ..
     } = idents;
     // How the `impl<S>` and `impl<T>` blocks name the trait.
     let trait_path = rust_path_to_tokens(&module_qualified(trait_name.to_string()));
@@ -2879,6 +2936,31 @@ mod tests {
         assert!(!code.contains("/fixture.nested.PingService/Watch"));
         assert!(!code.contains("::std::"));
         assert!(!code.contains("::connectrpc::"));
+    }
+
+    #[test]
+    fn portable_streaming_respects_generation_features() {
+        let mut file = minimal_file_with_methods("fixture.nested", &["Ping", "Watch", "Talk"]);
+        file.service[0].method[1].server_streaming = Some(true);
+        file.service[0].method[2].server_streaming = Some(true);
+        file.service[0].method[2].client_streaming = Some(true);
+        let request = CodeGeneratorRequest {
+            proto_file: vec![file],
+            file_to_generate: vec!["ping.proto".into()],
+            parameter: Some(
+                "buffa_module=crate::proto,profile=portable,portable_unary_feature=endpoint-unary,portable_streaming_feature=endpoint-stream".into(),
+            ),
+            ..Default::default()
+        };
+        let generated = generate(&request).unwrap();
+        let code = generated.file[0].content.as_ref().unwrap();
+        assert!(code.contains("#[cfg(feature = \"endpoint-unary\")]"));
+        assert!(code.contains("#[cfg(feature = \"endpoint-stream\")]"));
+        assert!(code.contains("::connectrpc_portable::streaming::Method"));
+        assert!(code.contains("/fixture.nested.PingService/Watch"));
+        assert!(code.contains("pub struct PingServiceStreamingClient"));
+        assert!(!code.contains("/fixture.nested.PingService/Talk"));
+        assert!(!code.contains("::std::"));
     }
 
     #[test]

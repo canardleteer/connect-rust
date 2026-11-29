@@ -1,8 +1,10 @@
 use buffa::{DecodeError, HasMessageView, view::MessageView};
 
-use super::{PROTO, ProtocolError, has_media};
+#[cfg(any(feature = "unary", feature = "json"))]
+use crate::protocol::JSON;
+use crate::protocol::{PROTO, ProtocolError, has_media};
 
-/// The message codec for a unary POST.
+/// The message codec of a Connect call.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Codec {
@@ -15,12 +17,26 @@ pub enum Codec {
 }
 
 impl Codec {
-    pub(super) fn from_content_type(value: Option<&str>) -> Result<Self, ProtocolError> {
-        if has_media(value, PROTO) {
+    #[cfg(feature = "unary")]
+    pub(crate) fn from_content_type(value: Option<&str>) -> Result<Self, ProtocolError> {
+        Self::from_media(value, PROTO, JSON)
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn from_stream_content_type(value: Option<&str>) -> Result<Self, ProtocolError> {
+        Self::from_media(
+            value,
+            "application/connect+proto",
+            "application/connect+json",
+        )
+    }
+
+    fn from_media(value: Option<&str>, protobuf: &str, _json: &str) -> Result<Self, ProtocolError> {
+        if has_media(value, protobuf) {
             return Ok(Self::Proto);
         }
         #[cfg(feature = "json")]
-        if value.is_some_and(valid_json_content_type) {
+        if value.is_some_and(|value| valid_json_content_type(value, _json)) {
             return Ok(Self::Json);
         }
         Err(ProtocolError::ContentType)
@@ -31,7 +47,17 @@ impl Codec {
         match self {
             Self::Proto => PROTO,
             #[cfg(feature = "json")]
-            Self::Json => super::JSON,
+            Self::Json => JSON,
+        }
+    }
+
+    /// The streaming HTTP content type for this codec.
+    #[cfg(feature = "streaming")]
+    pub const fn stream_content_type(self) -> &'static str {
+        match self {
+            Self::Proto => "application/connect+proto",
+            #[cfg(feature = "json")]
+            Self::Json => "application/connect+json",
         }
     }
 }
@@ -71,9 +97,9 @@ impl<'a, M: HasMessageView> Decoded<'a, M> {
 }
 
 #[cfg(feature = "json")]
-fn valid_json_content_type(value: &str) -> bool {
+fn valid_json_content_type(value: &str, expected_media: &str) -> bool {
     let (media, attributes) = value.split_once(';').unwrap_or((value, ""));
-    if !media.trim_ascii().eq_ignore_ascii_case(super::JSON) {
+    if !media.trim_ascii().eq_ignore_ascii_case(expected_media) {
         return false;
     }
 
@@ -140,14 +166,14 @@ pub enum JsonError {
 }
 
 #[cfg(feature = "json")]
-pub(super) struct JsonCodec<M> {
+pub(crate) struct JsonCodec<M> {
     serialize: fn(&M) -> Result<alloc::vec::Vec<u8>, serde_json::Error>,
     deserialize: fn(&[u8]) -> Result<M, serde_json::Error>,
 }
 
 #[cfg(feature = "json")]
 impl<M> JsonCodec<M> {
-    pub(super) const fn new() -> Self
+    pub(crate) const fn new() -> Self
     where
         M: serde::Serialize + serde::de::DeserializeOwned,
     {
@@ -157,11 +183,11 @@ impl<M> JsonCodec<M> {
         }
     }
 
-    pub(super) fn decode(&self, input: &[u8]) -> Result<M, JsonError> {
+    pub(crate) fn decode(&self, input: &[u8]) -> Result<M, JsonError> {
         (self.deserialize)(input).map_err(JsonError::Decode)
     }
 
-    pub(super) fn encode(
+    pub(crate) fn encode(
         &self,
         message: &M,
         output: &mut [u8],
@@ -189,6 +215,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "unary")]
     #[test]
     fn json_media_type_accepts_utf8_and_ignores_unrelated_parameters() {
         for value in [

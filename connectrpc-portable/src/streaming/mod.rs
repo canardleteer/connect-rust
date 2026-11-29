@@ -3,18 +3,132 @@
 //! HTTP adapters supply the body I/O, deadlines and connection disposition.
 //! An envelope can span any number of HTTP chunks or DATA frames.
 
+mod client;
 mod end_stream;
+mod server;
 
+#[cfg(feature = "json")]
+pub use crate::codec::JsonError;
+pub use crate::{
+    codec::{Codec, Decoded},
+    protocol::{CallOptions, Method, ProtocolError},
+};
+pub use client::{Client, ClientTransport, ResponseHead, ServerStream, WireRequest};
 pub use end_stream::{EndStream, EndStreamError};
+pub use server::{
+    Request, RequestError, ResponseHead as WireResponseHead, ResponseWriter, ServerBuffers,
+    ServerTransport,
+};
+
+use buffa::{HasMessageView, Message, SizeCache};
+use core::marker::PhantomData;
 
 use crate::{
-    Limits,
+    Limits, Status, binary,
     transport::{BodyError, BodyRead, BodyWrite, write_all},
 };
 
 const HEADER_SIZE: usize = 5;
 const COMPRESSED: u8 = 0x01;
 const END_STREAM: u8 = 0x02;
+
+/// An unsuccessful streaming call.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CallError<E> {
+    /// A Connect request or response head is invalid.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    /// A server-streaming request lacked its single message or had extra bytes.
+    #[error("server streaming requires exactly one request message")]
+    RequestCount,
+    /// Envelope framing, body I/O, or terminal JSON failed.
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError<E>),
+    /// The HTTP adapter failed outside the envelope sequence.
+    #[error(transparent)]
+    Body(#[from] BodyError<E>),
+    /// The binary message could not be encoded.
+    #[error(transparent)]
+    Encode(#[from] binary::EncodeError),
+    /// The incoming binary message is invalid or exceeds a decode budget.
+    #[error(transparent)]
+    Decode(#[from] buffa::DecodeError),
+    /// A ProtoJSON codec, parse, or capacity error.
+    #[cfg(feature = "json")]
+    #[error(transparent)]
+    Json(#[from] JsonError),
+    /// The peer replied with a failure.
+    #[error("{status}")]
+    Remote {
+        /// The HTTP response status.
+        http_status: u16,
+        /// The Connect error.
+        status: Status,
+    },
+}
+
+struct MessageCodec<'a, M> {
+    codec: Codec,
+    message: PhantomData<&'a fn(M)>,
+    #[cfg(feature = "json")]
+    json: Option<&'a crate::codec::JsonCodec<M>>,
+}
+
+impl<In, Out> Method<In, Out> {
+    fn request_codec(&self, codec: Codec) -> MessageCodec<'_, In> {
+        MessageCodec {
+            codec,
+            message: PhantomData,
+            #[cfg(feature = "json")]
+            json: self.json_request.as_ref(),
+        }
+    }
+
+    fn response_codec(&self, codec: Codec) -> MessageCodec<'_, Out> {
+        MessageCodec {
+            codec,
+            message: PhantomData,
+            #[cfg(feature = "json")]
+            json: self.json_response.as_ref(),
+        }
+    }
+}
+
+impl<M: Message> MessageCodec<'_, M> {
+    fn encode<E>(
+        &self,
+        value: &M,
+        output: &mut [u8],
+        limit: usize,
+        cache: &mut SizeCache,
+    ) -> Result<usize, CallError<E>> {
+        match self.codec {
+            Codec::Proto => Ok(binary::encode(value, output, limit, cache)?),
+            #[cfg(feature = "json")]
+            Codec::Json => Ok(self
+                .json
+                .ok_or(JsonError::Unavailable)?
+                .encode(value, output, limit)?),
+        }
+    }
+}
+
+impl<M: HasMessageView> MessageCodec<'_, M> {
+    fn decode<'a, E>(
+        &self,
+        input: &'a [u8],
+        limits: &Limits,
+    ) -> Result<Decoded<'a, M>, CallError<E>> {
+        match self.codec {
+            Codec::Proto => Ok(Decoded::Binary(binary::decode::<M>(input, &limits.decode)?)),
+            #[cfg(feature = "json")]
+            Codec::Json => Ok(Decoded::Json(
+                self.json.ok_or(JsonError::Unavailable)?.decode(input)?,
+            )),
+        }
+    }
+}
 
 /// The direction of a Connect envelope sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -299,5 +413,7 @@ async fn write_frame<W: BodyWrite>(
     write_all(body, payload).await
 }
 
+#[cfg(test)]
+mod rpc_tests;
 #[cfg(test)]
 mod tests;

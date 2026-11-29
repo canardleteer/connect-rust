@@ -5,12 +5,11 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache};
 
 #[cfg(feature = "json")]
 use super::JsonError;
-use super::{
-    Codec, Decoded, JSON, Method, PROTO, ProtocolError, check_identity, check_path, header,
-};
+use super::{Codec, Decoded, Method, ProtocolError};
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, ReplyMetadata, Status, Timeout, binary,
     metadata::{reserved, validate_custom},
+    protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, read_body},
 };
 
@@ -50,14 +49,8 @@ impl<'a> Request<'a> {
             .check_headers(headers.iter().copied())
             .map_err(ProtocolError::from)?;
         let codec = Codec::from_content_type(header(headers, "content-type")?)?;
-        check_identity(headers)?;
-        if header(headers, "connect-protocol-version")?.is_some_and(|value| value != "1") {
-            return Err(ProtocolError::Header("connect-protocol-version").into());
-        }
-        let timeout = header(headers, "connect-timeout-ms")?
-            .map(str::parse::<Timeout>)
-            .transpose()
-            .map_err(|_| ProtocolError::Header("connect-timeout-ms"))?;
+        check_encoding(headers, "content-encoding")?;
+        let timeout = request_timeout(headers)?;
         if timeout.is_some_and(|duration| duration.duration().is_zero()) {
             return Err(RequestError::Deadline);
         }

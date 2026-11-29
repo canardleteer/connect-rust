@@ -12,6 +12,37 @@ pub(super) fn is_unary(method: &MethodDescriptorProto) -> bool {
     !method.client_streaming.unwrap_or(false) && !method.server_streaming.unwrap_or(false)
 }
 
+pub(super) fn is_server_streaming(method: &MethodDescriptorProto) -> bool {
+    !method.client_streaming.unwrap_or(false) && method.server_streaming.unwrap_or(false)
+}
+
+fn method_descriptor(
+    gate: &TokenStream,
+    declaration: TokenStream,
+    constructor: TokenStream,
+    json_feature: Option<&str>,
+) -> TokenStream {
+    if let Some(feature) = json_feature {
+        quote! {
+            #gate
+            #[cfg(feature = #feature)]
+            #declaration = #constructor.with_json();
+            #gate
+            #[cfg(not(feature = #feature))]
+            #declaration = #constructor;
+        }
+    } else {
+        quote! { #gate #declaration = #constructor; }
+    }
+}
+
+fn client_gate(batch: &BatchState) -> Option<TokenStream> {
+    batch.gate_client_feature.then(|| {
+        let feature = batch.client_feature_name();
+        quote! { #[cfg(feature = #feature)] }
+    })
+}
+
 pub(super) fn generate_file(
     file: &FileDescriptorProto,
     resolver: &TypeResolver<'_>,
@@ -28,6 +59,7 @@ pub(super) fn generate_file(
         };
         let idents = ServiceIdents::new(name);
         check_module_collisions(file, &full_name, service, &idents, batch)?;
+        let streaming = generate_streaming(service, package, &full_name, resolver, &idents, batch)?;
         let ServiceIdents {
             trait_name,
             client_name,
@@ -35,6 +67,11 @@ pub(super) fn generate_file(
             service_name_const,
             ..
         } = idents;
+        let unary_gate = batch
+            .portable_unary_feature
+            .as_ref()
+            .map(|feature| quote! { #[cfg(feature = #feature)] })
+            .unwrap_or_default();
         let mut descriptors = TokenStream::new();
         let mut handlers = TokenStream::new();
         let mut calls = TokenStream::new();
@@ -52,16 +89,12 @@ pub(super) fn generate_file(
                 pub const #descriptor: ::connectrpc_portable::unary::Method<#input, #response>
             };
             let constructor = quote! { ::connectrpc_portable::unary::Method::new(#path) };
-            if let Some(feature) = &batch.portable_json_feature {
-                descriptors.extend(quote! {
-                    #[cfg(feature = #feature)]
-                    #declaration = #constructor.with_json();
-                    #[cfg(not(feature = #feature))]
-                    #declaration = #constructor;
-                });
-            } else {
-                descriptors.extend(quote! { #declaration = #constructor; });
-            }
+            descriptors.extend(method_descriptor(
+                &unary_gate,
+                declaration,
+                constructor,
+                batch.portable_json_feature.as_deref(),
+            ));
             handlers.extend(quote! {
                 /// Handle one decoded unary request.
                 async fn #method_ident(
@@ -91,24 +124,24 @@ pub(super) fn generate_file(
                 ).await,
             });
         }
-        let client_gate = batch.gate_client_feature.then(|| {
-            let feature = batch.client_feature_name();
-            quote! { #[cfg(feature = #feature)] }
-        });
+        let client_gate = client_gate(batch);
         output.extend(quote! {
             /// Fully qualified protobuf service name.
             pub const #service_name_const: &str = #full_name;
             #descriptors
 
+            #unary_gate
             /// Portable handlers for this service's unary procedures.
             #[allow(async_fn_in_trait)]
             pub trait #trait_name {
                 #handlers
             }
 
+            #unary_gate
             /// Statically dispatched unary service.
             pub struct #server_name<S>(pub S);
 
+            #unary_gate
             impl<S: #trait_name> #server_name<S> {
                 /// Dispatch a validated HTTP request to its typed handler.
                 ///
@@ -133,15 +166,147 @@ pub(super) fn generate_file(
                 }
             }
 
+            #unary_gate
             #client_gate
             /// Typed portable unary client.
             pub struct #client_name<T>(pub ::connectrpc_portable::unary::Client<T>);
 
+            #unary_gate
             #client_gate
             impl<T: ::connectrpc_portable::unary::ClientTransport> #client_name<T> {
                 #calls
             }
+
+            #streaming
         });
     }
     Ok(output)
+}
+
+fn generate_streaming(
+    service: &super::ServiceDescriptorProto,
+    package: &str,
+    full_name: &str,
+    resolver: &TypeResolver<'_>,
+    idents: &ServiceIdents,
+    batch: &BatchState,
+) -> Result<TokenStream> {
+    let Some(feature) = &batch.portable_streaming_feature else {
+        return Ok(TokenStream::new());
+    };
+    let gate = quote! { #[cfg(feature = #feature)] };
+    let stream = quote! { ::connectrpc_portable::streaming };
+    let body_read = quote! { ::connectrpc_portable::transport::BodyRead };
+    let trait_name = &idents.streaming_trait_name;
+    let server_name = &idents.streaming_server_name;
+    let client_name = &idents.streaming_client_name;
+    let mut descriptors = TokenStream::new();
+    let mut handlers = TokenStream::new();
+    let mut calls = TokenStream::new();
+    let mut dispatch = TokenStream::new();
+    for method in service
+        .method
+        .iter()
+        .filter(|method| is_server_streaming(method))
+    {
+        let name = method.name.as_deref().unwrap_or("");
+        let method_ident = make_field_ident(&name.to_snake_case());
+        let descriptor = method_spec_const_ident(service, name);
+        let path = format!("/{full_name}/{name}");
+        let input = resolver.rust_type(method.input_type.as_deref().unwrap_or(""), package)?;
+        let output = resolver.rust_type(method.output_type.as_deref().unwrap_or(""), package)?;
+        descriptors.extend(method_descriptor(
+            &gate,
+            quote! {
+                /// Procedure path and message types.
+                pub const #descriptor: #stream::Method<#input, #output>
+            },
+            quote! { #stream::Method::new(#path) },
+            batch.portable_json_feature.as_deref(),
+        ));
+        handlers.extend(quote! {
+            /// Serve the request and send responses as they become available.
+            async fn #method_ident<__Transport: #stream::ServerTransport>(
+                &self,
+                context: &#stream::Request<'_>,
+                message: #stream::Decoded<'_, #input>,
+                response: &mut #stream::ResponseWriter<'_, #output, __Transport>,
+            ) -> ::core::result::Result<
+                #stream::EndStream,
+                #stream::CallError<<__Transport as #body_read>::Error>,
+            >;
+        });
+        calls.extend(quote! {
+            /// Send one request and open a typed response stream.
+            pub async fn #method_ident<'call>(
+                &'call mut self,
+                message: &#input,
+                options: #stream::CallOptions<'_>,
+                send: &mut [u8],
+                cache: &mut ::buffa::SizeCache,
+            ) -> ::core::result::Result<
+                #stream::ServerStream<'call, #output, T::Body<'call>>,
+                #stream::CallError<T::Error>,
+            > {
+                self.0.server_stream(&#descriptor, message, options, send, cache).await
+            }
+        });
+        dispatch.extend(quote! {
+            #path => request.handle(
+                &#descriptor, transport, buffers,
+                async |message, response| {
+                    #trait_name::#method_ident(&self.0, request, message, response).await
+                },
+            ).await,
+        });
+    }
+    if descriptors.is_empty() {
+        return Ok(TokenStream::new());
+    }
+    let client_gate = client_gate(batch);
+    Ok(quote! {
+        #descriptors
+
+        #gate
+        /// Portable handlers for this service's streaming procedures.
+        #[allow(async_fn_in_trait)]
+        pub trait #trait_name {
+            #handlers
+        }
+
+        #gate
+        /// Statically dispatched streaming service.
+        pub struct #server_name<S>(pub S);
+
+        #gate
+        impl<S: #trait_name> #server_name<S> {
+            /// Dispatch a validated streaming request to its typed handler.
+            ///
+            /// # Errors
+            ///
+            /// Returns a local codec, protocol, storage, or transport failure.
+            pub async fn dispatch<__Transport: #stream::ServerTransport>(
+                &self,
+                request: &#stream::Request<'_>,
+                transport: &mut __Transport,
+                buffers: #stream::ServerBuffers<'_, '_>,
+            ) -> ::core::result::Result<(), #stream::CallError<<__Transport as #body_read>::Error>> {
+                match request.path() {
+                    #dispatch
+                    _ => #stream::RequestError::Procedure.respond(transport, request.limits()).await,
+                }
+            }
+        }
+
+        #gate
+        #client_gate
+        /// Typed portable streaming client.
+        pub struct #client_name<T>(pub #stream::Client<T>);
+
+        #gate
+        #client_gate
+        impl<T: #stream::ClientTransport> #client_name<T> {
+            #calls
+        }
+    })
 }

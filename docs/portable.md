@@ -7,7 +7,8 @@ supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
 serve a call in one task with a handler that borrows local state.
 
 The default `unary` feature enables the generated client and server APIs.
-The independent `streaming` feature enables Connect envelope framing.
+The independent `streaming` feature enables Connect envelope framing and
+server-streaming clients and servers.
 With both disabled the crate exposes binary codecs, scratch storage,
 limits, and status types. The `json` feature adds ProtoJSON message support.
 Connect status bodies and terminal responses use JSON in all profiles.
@@ -150,3 +151,42 @@ metadata yields `EndStream`. An unrecognized or missing terminal error
 code maps to `unknown` and preserves the error message and details.
 Dropped pending I/O closes the envelope reader or writer and releases
 its borrowed storage. The adapter handles transport cleanup.
+
+## Server-streaming procedures
+
+Select `Config::portable_streaming_feature("streaming")` or
+`portable_streaming_feature=streaming` in the plugin options. Forward
+that consumer feature to `connectrpc-portable/streaming`. To build
+streaming without unary, disable the runtime's default features and
+gate the generated unary bindings with `portable_unary_feature`.
+Message ProtoJSON uses the same `portable_json_feature` setting for both
+procedure shapes.
+
+For a service named `Echo`, the streaming profile generates
+`EchoStreamingClient`, `EchoStreamingServer`, and an `EchoStreaming`
+handler trait. A typed client method sends its request and opens a
+`ServerStream`. The streaming `ClientTransport` writes the one
+request with `WireRequest::send`, validates the HTTP head through
+`ResponseHead::accept`, and returns a reader that stays attached to
+the exchange. Call `ServerStream::next` with receive scratch for each
+item. Read leading metadata from `headers` and trailing metadata from
+`trailers` once the terminal envelope arrives. Drop the reader to
+cancel, or recover it with `into_body` for adapter-specific cleanup.
+
+A server adapter validates the head with `streaming::Request::prepare`
+and drives generated `dispatch` under the call deadline. The runtime
+requires one complete request envelope followed by HTTP end-of-body.
+A handler can use `ResponseWriter::start` to set leading metadata and
+`send` to write and flush each item before producing the next.
+Returning `EndStream` sends the final success or failure and trailers.
+The handler's future can borrow its task-local state across these
+writes.
+
+| Server-streaming trigger | Result and cleanup |
+| --- | --- |
+| Missing or extra request messages | The server sends a terminal `unimplemented` status. Dispose of any unread request framing. |
+| An envelope claims compression under identity | The server reports terminal `internal`. The client reports an envelope failure when it receives such a frame. |
+| A message crosses its wire or receive storage limit | The reader stops before assembling its payload. The server maps this to `resource_exhausted`. The adapter handles unread bytes or retires the stream. |
+| A response message cannot fit in send scratch | The handler gets a local encode or storage error before starting that message. It may send a smaller message or return a terminal error. |
+| The peer fails after producing messages | The client receives the available messages and then a remote error from `next`. Leading and terminal metadata remain accessible until the reader is dropped. |
+| The peer disappears or a pending read or write is canceled | The adapter interrupts the I/O future and disposes of its exchange. Dropping the stream releases its borrowed scratch. Reuse depends on the adapter's HTTP framing state. |

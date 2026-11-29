@@ -110,6 +110,22 @@ impl Config {
         self
     }
 
+    /// Gate the portable unary bindings behind a consumer Cargo feature.
+    #[must_use]
+    pub fn portable_unary_feature(mut self, feature: impl Into<String>) -> Self {
+        self.options.portable_unary_feature = Some(feature.into());
+        self
+    }
+
+    /// Generate portable streaming bindings behind a consumer Cargo feature.
+    ///
+    /// Forward this feature to `connectrpc-portable/streaming`.
+    #[must_use]
+    pub fn portable_streaming_feature(mut self, feature: impl Into<String>) -> Self {
+        self.options.portable_streaming_feature = Some(feature.into());
+        self
+    }
+
     /// Add `.proto` files to compile.
     #[must_use]
     pub fn files(mut self, files: &[impl AsRef<Path>]) -> Self {

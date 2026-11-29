@@ -4,25 +4,13 @@ use buffa::{HasMessageView, Message, SizeCache};
 
 #[cfg(feature = "json")]
 use super::JsonError;
-use super::{
-    Codec, Decoded, JSON, Method, ProtocolError, check_identity, check_path, has_media, header,
-};
+use super::{CallOptions, Codec, Decoded, Method, ProtocolError};
 use crate::{
     Code, Header, Limits, MetadataError, ReplyMetadata, Status, Timeout, binary,
     metadata::{reserved, strip_prefix, validate_custom},
+    protocol::{JSON, check_encoding, check_path, has_media, header},
     transport::{BodyError, BodyRead, read_body},
 };
-
-/// Request metadata and an optional adapter deadline.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CallOptions<'a> {
-    /// Message codec used for the request and successful response.
-    pub codec: Codec,
-    /// Custom fields to send with the request.
-    pub headers: &'a [Header<'a>],
-    /// A finite budget for connecting, sending and receiving the response.
-    pub timeout: Option<Timeout>,
-}
 
 /// Caller-provided storage for a unary client call.
 pub struct ClientBuffers<'a, 'receive> {
@@ -229,7 +217,7 @@ impl ResponseReceiver<'_, '_> {
             return Err(ProtocolError::ResponseState);
         }
         self.limits.check_headers(headers.iter().copied())?;
-        check_identity(headers)?;
+        check_encoding(headers, "content-encoding")?;
         let content_type = header(headers, "content-type")?;
         if status == 200 && Codec::from_content_type(content_type)? != self.codec {
             return Err(ProtocolError::UnexpectedCodec);
