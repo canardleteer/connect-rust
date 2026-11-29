@@ -48,6 +48,7 @@ use connectrpc_codegen::codegen::{self, Options};
 
 pub use connectrpc_codegen::codegen::CodeGenConfig;
 pub use connectrpc_codegen::codegen::EncodableImpls;
+pub use connectrpc_codegen::codegen::Profile;
 
 /// How to acquire a `FileDescriptorSet` from `.proto` files.
 #[derive(Debug, Clone, Default)]
@@ -88,6 +89,15 @@ impl Config {
             emit_rerun_directives: true,
             options: Options::default(),
         }
+    }
+
+    /// Select the runtime API for generated service stubs.
+    ///
+    /// For portable protobuf-only consumers, also call `generate_json(false)`.
+    #[must_use]
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.options.profile = profile;
+        self
     }
 
     /// Add `.proto` files to compile.

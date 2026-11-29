@@ -34,6 +34,8 @@ use crate::plugin::CodeGeneratorRequest;
 use crate::plugin::CodeGeneratorResponse;
 use crate::plugin::CodeGeneratorResponseFile;
 
+mod portable;
+
 /// Options for ConnectRPC code generation.
 ///
 /// These control both the underlying buffa message generation and the
@@ -45,6 +47,9 @@ use crate::plugin::CodeGeneratorResponseFile;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
+    /// Runtime API to emit for service stubs.
+    pub profile: Profile,
+
     /// The underlying buffa-codegen configuration. Set any
     /// [`CodeGenConfig`] field directly here; connectrpc passes it through
     /// verbatim except for [`CodeGenConfig::generate_views`], which is
@@ -114,6 +119,17 @@ pub struct Options {
     pub encodable_impls: EncodableImpls,
 }
 
+/// Runtime API selected for generated service stubs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Profile {
+    /// The existing hosted Connect, gRPC and gRPC-Web bindings.
+    #[default]
+    Hosted,
+    /// Transport-independent unary POST bindings for `connectrpc-portable`.
+    Portable,
+}
+
 /// Which messages get generated `::connectrpc::Encodable` view impl
 /// pairs. See [`Options::encodable_impls`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,6 +149,7 @@ impl Default for Options {
         let mut buffa = CodeGenConfig::default();
         buffa.generate_json = true;
         Self {
+            profile: Profile::default(),
             buffa,
             gate_client_feature: false,
             client_feature_name: "client".into(),
@@ -181,6 +198,11 @@ fn emit_service_files(
     options: &Options,
     client_feature_name: &str,
 ) -> Result<Vec<GeneratedFile>> {
+    if options.profile == Profile::Portable
+        && options.encodable_impls == EncodableImpls::AllMessages
+    {
+        anyhow::bail!("encodable_impls=all_messages requires the hosted profile");
+    }
     let mut out = Vec::new();
     // Dedup state shared across the whole batch, not per file:
     // - output-type Encodable impls (else two files sharing an output
@@ -192,6 +214,7 @@ fn emit_service_files(
     // - module-scope service and method identifiers (issue #279), and the
     //   types buffa puts in that module (issue #330), for the same reason.
     let mut batch = BatchState {
+        profile: options.profile,
         colliding_aliases: collect_alias_collisions(proto_file, file_to_generate),
         root_types: buffa_root_types(proto_file, file_to_generate, resolver),
         gate_client_feature: options.gate_client_feature,
@@ -594,6 +617,8 @@ pub fn generate_services(
 ///   types emitted); accepted for compatibility with the unified path.
 /// - `gate_client_feature` — prefix every emitted `FooClient<T>`
 ///   struct and its `impl` block with `#[cfg(feature = "client")]`.
+/// - `profile=portable` — emit transport-independent unary bindings.
+///   `profile=hosted` is the default.
 /// - `gate_client_feature=<name>` — same gate, but use `<name>` as the
 ///   Cargo feature instead of `client`.
 /// - `encodable_impls=all_messages` — emit the `::connectrpc::Encodable`
@@ -688,6 +713,14 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                 }
                 options.gate_client_feature = true;
                 options.client_feature_name = feature.to_string();
+            } else if let Some(value) = opt.strip_prefix("profile=") {
+                options.profile = match value.trim() {
+                    "portable" => Profile::Portable,
+                    "hosted" => Profile::Hosted,
+                    other => {
+                        anyhow::bail!("invalid profile {other:?}, expected hosted or portable")
+                    }
+                };
             } else if let Some(value) = opt.strip_prefix("encodable_impls=") {
                 match value.trim() {
                     "all_messages" => options.encodable_impls = EncodableImpls::AllMessages,
@@ -716,7 +749,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                         return Err(anyhow::anyhow!(
                             "unknown plugin option: {opt:?}. Supported: \
                              buffa_module=<rust_path>, extern_path=<proto>=<rust>, \
-                             encodable_impls=<all_messages|outputs>, \
+                             profile=<hosted|portable>, encodable_impls=<all_messages|outputs>, \
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
                              no_register_fn, gate_client_feature, \
@@ -956,6 +989,7 @@ type IdentsByPackage =
 /// Per-batch dedup state passed through the per-file emission loop.
 #[derive(Default)]
 struct BatchState {
+    profile: Profile,
     /// Proto FQNs of output types whose `Encodable<M>` view impls have
     /// already been emitted (global; impls are not module-scoped).
     encodable_seen: std::collections::BTreeSet<String>,
@@ -1019,6 +1053,9 @@ fn generate_connect_services(
     resolver: &TypeResolver<'_>,
     batch: &mut BatchState,
 ) -> Result<TokenStream> {
+    if batch.profile == Profile::Portable {
+        return portable::generate_file(file, resolver, batch);
+    }
     let mut tokens = TokenStream::new();
 
     // Generated code reaches everything it does not declare itself through a
@@ -1537,15 +1574,9 @@ impl ServiceIdents {
         }
     }
 
-    /// Every module-scope identifier, trait first so a whole-service clash
-    /// (`XGet` / `X_Get`) is reported against the name the user recognizes.
-    fn iter(&self) -> impl Iterator<Item = &Ident> {
-        self.types().chain([&self.service_name_const])
-    }
-
     /// The identifiers that name a type or trait, which a message or enum of
     /// the same name collides with. The constant is a value, so it does not.
-    fn types(&self) -> impl Iterator<Item = &Ident> {
+    fn types(&self) -> impl Iterator<Item = &Ident> + Clone {
         [
             &self.trait_name,
             &self.ext_trait_name,
@@ -1588,8 +1619,13 @@ fn check_module_collisions(
 
     let file_name = file.name.as_deref().unwrap_or("");
     let package = file.package.as_deref().unwrap_or("");
+    let profile = batch.profile;
+    let types = idents.types().filter(|ident| {
+        profile == Profile::Hosted
+            || (*ident != &idents.ext_trait_name && *ident != &idents.register_marker_name)
+    });
     if let Some(root_types) = batch.root_types.get(package) {
-        for ident in idents.types() {
+        for ident in types.clone() {
             if let Some(prev) = root_types.get(&ident.to_string()) {
                 anyhow::bail!(
                     "{prev} and service {full_service_name} in {file_name} both \
@@ -1603,19 +1639,23 @@ fn check_module_collisions(
     // Producers are rendered for the message up front, with their kind
     // and file, so the user can find both sides without guessing whether
     // `pkg.XGet.Foo` is a service or a method.
-    let service_items = idents.iter().map(|ident| {
+    let service_items = types.chain([&idents.service_name_const]).map(|ident| {
         (
             ident.to_string(),
             format!("service {full_service_name} in {file_name}"),
         )
     });
-    let method_items = service.method.iter().map(|m| {
-        let method_name = m.name.as_deref().unwrap_or("");
-        (
-            method_spec_const_ident(service, method_name).to_string(),
-            format!("method {full_service_name}.{method_name} in {file_name}"),
-        )
-    });
+    let method_items = service
+        .method
+        .iter()
+        .filter(|method| profile == Profile::Hosted || portable::is_unary(method))
+        .map(|m| {
+            let method_name = m.name.as_deref().unwrap_or("");
+            (
+                method_spec_const_ident(service, method_name).to_string(),
+                format!("method {full_service_name}.{method_name} in {file_name}"),
+            )
+        });
     for (ident, producer) in service_items.chain(method_items) {
         match module.entry(ident) {
             Entry::Occupied(prev) if *prev.get() == producer => anyhow::bail!(
@@ -2795,6 +2835,59 @@ mod tests {
         // Should NOT contain ///H (no space) or ///  H (double space).
         assert!(!out.contains("///Hello"), "got: {out}");
         assert!(!out.contains("///  Hello"), "got: {out}");
+    }
+
+    #[test]
+    fn portable_profile_emits_typed_unary_stubs() {
+        let mut file = minimal_file_with_methods("fixture.nested", &["Ping", "Watch"]);
+        file.service[0].method[1].server_streaming = Some(true);
+        let targets = ["ping.proto".to_string()];
+        let mut options = Options {
+            profile: Profile::Portable,
+            ..Options::default()
+        };
+        options.buffa.generate_json = false;
+        let files = generate_files(&[file], &targets, &options).unwrap();
+        let companion = files
+            .iter()
+            .find(|file| file.kind == GeneratedFileKind::Companion)
+            .unwrap();
+        let code = &companion.content;
+        assert!(code.contains("::connectrpc_portable::unary::Method"));
+        assert!(code.contains("/fixture.nested.PingService/Ping"));
+        assert!(code.contains("::core::result::Result"));
+        assert!(!code.contains("/fixture.nested.PingService/Watch"));
+        assert!(!code.contains("::std::"));
+        assert!(!code.contains("::connectrpc::"));
+    }
+
+    #[test]
+    fn plugin_selects_profile_and_preserves_the_hosted_default() {
+        let file = minimal_file(None, ".Empty", ".Empty", &["Empty"]);
+        let request = |parameter: &str| CodeGeneratorRequest {
+            proto_file: vec![file.clone()],
+            file_to_generate: vec!["ping.proto".into()],
+            parameter: Some(parameter.into()),
+            ..Default::default()
+        };
+        let default = generate(&request("buffa_module=crate::proto")).unwrap();
+        let hosted = generate(&request("buffa_module=crate::proto,profile=hosted")).unwrap();
+        assert_eq!(default.file, hosted.file);
+        let portable = generate(&request(
+            "buffa_module=crate::proto,profile=portable,gate_client_feature",
+        ))
+        .unwrap();
+        let code = portable.file[0].content.as_ref().unwrap();
+        assert!(code.contains("/PingService/Ping"));
+        assert!(code.contains("#[cfg(feature = \"client\")]"));
+        assert!(code.contains("::connectrpc_portable::unary::Client"));
+        assert!(!code.contains("::connectrpc::"));
+        for parameter in [
+            "buffa_module=crate::proto,profile=unsupported",
+            "buffa_module=crate::proto,profile=portable,encodable_impls=all_messages",
+        ] {
+            assert!(generate(&request(parameter)).is_err());
+        }
     }
 
     /// Build a minimal proto file with one message type and one service method.

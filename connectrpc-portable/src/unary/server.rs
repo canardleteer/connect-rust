@@ -84,6 +84,11 @@ impl<'a> Request<'a> {
         self.timeout
     }
 
+    /// The endpoint limits that were applied during preparation.
+    pub const fn limits(&self) -> &'a Limits {
+        self.limits
+    }
+
     /// Iterate over the request's custom metadata.
     pub fn metadata(&self) -> impl Iterator<Item = Header<'a>> {
         self.headers
