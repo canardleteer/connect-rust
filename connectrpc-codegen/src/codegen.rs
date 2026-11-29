@@ -50,6 +50,10 @@ pub struct Options {
     /// Runtime API to emit for service stubs.
     pub profile: Profile,
 
+    /// Consumer Cargo feature that attaches ProtoJSON codecs to portable
+    /// method descriptors. Enable Buffa's JSON generation for the same builds.
+    pub portable_json_feature: Option<String>,
+
     /// The underlying buffa-codegen configuration. Set any
     /// [`CodeGenConfig`] field directly here; connectrpc passes it through
     /// verbatim except for [`CodeGenConfig::generate_views`], which is
@@ -150,6 +154,7 @@ impl Default for Options {
         buffa.generate_json = true;
         Self {
             profile: Profile::default(),
+            portable_json_feature: None,
             buffa,
             gate_client_feature: false,
             client_feature_name: "client".into(),
@@ -203,6 +208,14 @@ fn emit_service_files(
     {
         anyhow::bail!("encodable_impls=all_messages requires the hosted profile");
     }
+    if let Some(feature) = &options.portable_json_feature {
+        if options.profile != Profile::Portable {
+            anyhow::bail!("portable_json_feature requires the portable profile");
+        }
+        if !buffa_codegen::FeatureGateNames::is_valid_name(feature) {
+            anyhow::bail!("invalid portable_json_feature name {feature:?}");
+        }
+    }
     let mut out = Vec::new();
     // Dedup state shared across the whole batch, not per file:
     // - output-type Encodable impls (else two files sharing an output
@@ -215,6 +228,7 @@ fn emit_service_files(
     //   types buffa puts in that module (issue #330), for the same reason.
     let mut batch = BatchState {
         profile: options.profile,
+        portable_json_feature: options.portable_json_feature.clone(),
         colliding_aliases: collect_alias_collisions(proto_file, file_to_generate),
         root_types: buffa_root_types(proto_file, file_to_generate, resolver),
         gate_client_feature: options.gate_client_feature,
@@ -619,6 +633,8 @@ pub fn generate_services(
 ///   struct and its `impl` block with `#[cfg(feature = "client")]`.
 /// - `profile=portable` — emit transport-independent unary bindings.
 ///   `profile=hosted` is the default.
+/// - `portable_json_feature=<name>` — attach portable ProtoJSON codecs when
+///   the consumer enables the named Cargo feature.
 /// - `gate_client_feature=<name>` — same gate, but use `<name>` as the
 ///   Cargo feature instead of `client`.
 /// - `encodable_impls=all_messages` — emit the `::connectrpc::Encodable`
@@ -721,6 +737,8 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                         anyhow::bail!("invalid profile {other:?}, expected hosted or portable")
                     }
                 };
+            } else if let Some(value) = opt.strip_prefix("portable_json_feature=") {
+                options.portable_json_feature = Some(value.trim().into());
             } else if let Some(value) = opt.strip_prefix("encodable_impls=") {
                 match value.trim() {
                     "all_messages" => options.encodable_impls = EncodableImpls::AllMessages,
@@ -749,7 +767,8 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                         return Err(anyhow::anyhow!(
                             "unknown plugin option: {opt:?}. Supported: \
                              buffa_module=<rust_path>, extern_path=<proto>=<rust>, \
-                             profile=<hosted|portable>, encodable_impls=<all_messages|outputs>, \
+                             profile=<hosted|portable>, portable_json_feature=<name>, \
+                             encodable_impls=<all_messages|outputs>, \
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
                              no_register_fn, gate_client_feature, \
@@ -990,6 +1009,7 @@ type IdentsByPackage =
 #[derive(Default)]
 struct BatchState {
     profile: Profile,
+    portable_json_feature: Option<String>,
     /// Proto FQNs of output types whose `Encodable<M>` view impls have
     /// already been emitted (global; impls are not module-scoped).
     encodable_seen: std::collections::BTreeSet<String>,
@@ -2882,9 +2902,18 @@ mod tests {
         assert!(code.contains("#[cfg(feature = \"client\")]"));
         assert!(code.contains("::connectrpc_portable::unary::Client"));
         assert!(!code.contains("::connectrpc::"));
+        let json = generate(&request(
+            "buffa_module=crate::proto,profile=portable,portable_json_feature=wire-json",
+        ))
+        .unwrap();
+        let code = json.file[0].content.as_ref().unwrap();
+        assert!(code.contains("#[cfg(feature = \"wire-json\")]"));
+        assert!(code.contains(".with_json()"));
         for parameter in [
             "buffa_module=crate::proto,profile=unsupported",
             "buffa_module=crate::proto,profile=portable,encodable_impls=all_messages",
+            "buffa_module=crate::proto,portable_json_feature=wire-json",
+            "buffa_module=crate::proto,profile=portable,portable_json_feature=invalid/name",
         ] {
             assert!(generate(&request(parameter)).is_err());
         }

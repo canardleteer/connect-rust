@@ -3,7 +3,11 @@ use core::future::Future;
 
 use buffa::{DecodeError, HasMessageView, Message, SizeCache};
 
-use super::{JSON, PROTO, ProtocolError, check_identity, check_path, has_media, header};
+#[cfg(feature = "json")]
+use super::JsonError;
+use super::{
+    Codec, Decoded, JSON, Method, PROTO, ProtocolError, check_identity, check_path, header,
+};
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, ReplyMetadata, Status, Timeout, binary,
     metadata::{reserved, validate_custom},
@@ -22,6 +26,7 @@ pub struct Request<'a> {
     headers: &'a [Header<'a>],
     limits: &'a Limits,
     timeout: Option<Timeout>,
+    codec: Codec,
 }
 
 impl<'a> Request<'a> {
@@ -44,10 +49,7 @@ impl<'a> Request<'a> {
         limits
             .check_headers(headers.iter().copied())
             .map_err(ProtocolError::from)?;
-        let content_type = header(headers, "content-type")?;
-        if !has_media(content_type, PROTO) {
-            return Err(ProtocolError::ContentType.into());
-        }
+        let codec = Codec::from_content_type(header(headers, "content-type")?)?;
         check_identity(headers)?;
         if header(headers, "connect-protocol-version")?.is_some_and(|value| value != "1") {
             return Err(ProtocolError::Header("connect-protocol-version").into());
@@ -71,6 +73,7 @@ impl<'a> Request<'a> {
             headers,
             limits,
             timeout,
+            codec,
         })
     }
 
@@ -87,6 +90,11 @@ impl<'a> Request<'a> {
     /// The endpoint limits that were applied during preparation.
     pub const fn limits(&self) -> &'a Limits {
         self.limits
+    }
+
+    /// Codec negotiated for the request and the successful response.
+    pub const fn codec(&self) -> Codec {
+        self.codec
     }
 
     /// Iterate over the request's custom metadata.
@@ -111,19 +119,33 @@ impl<'a> Request<'a> {
         Ok(&output[..length])
     }
 
-    /// Decode the complete request body as a view tied to its storage.
+    /// Decode the complete request body with the procedure's codec.
     ///
     /// # Errors
     ///
-    /// Returns a wire limit or protobuf decode failure.
-    pub fn decode<'body, M: HasMessageView>(
+    /// Returns a wire limit, unavailable codec, or message decode failure.
+    pub fn decode<'body, M: HasMessageView, Out>(
         &self,
+        _method: &Method<M, Out>,
         body: &'body [u8],
-    ) -> Result<M::View<'body>, RequestError> {
+    ) -> Result<Decoded<'body, M>, RequestError> {
         if body.len() > self.limits.max_request_bytes {
             return Err(RequestError::BodyLimit);
         }
-        Ok(binary::decode::<M>(body, &self.limits.decode)?)
+        match self.codec {
+            Codec::Proto => Ok(Decoded::Binary(binary::decode::<M>(
+                body,
+                &self.limits.decode,
+            )?)),
+            #[cfg(feature = "json")]
+            Codec::Json => Ok(Decoded::Json(
+                _method
+                    .json_request
+                    .as_ref()
+                    .ok_or(JsonError::Unavailable)?
+                    .decode(body)?,
+            )),
+        }
     }
 
     /// Invoke one typed handler and encode the response in caller storage.
@@ -136,17 +158,30 @@ impl<'a> Request<'a> {
     /// Returns a local failure encoding the result or its response headers.
     pub async fn handle<'body, 'out, In: HasMessageView, Out: Message, F>(
         &self,
+        method: &Method<In, Out>,
         body: &'body [u8],
         output: &'out mut [u8],
         cache: &mut SizeCache,
-        handler: impl FnOnce(In::View<'body>) -> F,
+        handler: impl FnOnce(Decoded<'body, In>) -> F,
     ) -> Result<WireResponse<'out>, ResponseError>
     where
         F: Future<Output = Response<Out>>,
     {
-        match self.decode::<In>(body) {
-            Ok(message) => handler(message).await.encode(self.limits, output, cache),
-            Err(error) => error.reply(self.limits, output),
+        let message = match self.decode(method, body) {
+            Ok(message) => message,
+            Err(error) => return error.reply(self.limits, output),
+        };
+        let response = handler(message).await;
+        match self.codec {
+            Codec::Proto => response.encode(self.limits, output, cache),
+            #[cfg(feature = "json")]
+            Codec::Json => response.encode_with(self.limits, output, JSON, |message, output| {
+                Ok(method
+                    .json_response
+                    .as_ref()
+                    .ok_or(JsonError::Unavailable)?
+                    .encode(message, output, self.limits.max_response_bytes)?)
+            }),
         }
     }
 }
@@ -173,10 +208,14 @@ pub enum RequestError {
     /// Buffa rejected the request message.
     #[error(transparent)]
     Decode(#[from] DecodeError),
+    /// A ProtoJSON codec or message decode failure.
+    #[cfg(feature = "json")]
+    #[error(transparent)]
+    Json(#[from] JsonError),
 }
 
 impl RequestError {
-    /// Encode the rejection as an HTTP response with Connect JSON.
+    /// Encode the rejection as an HTTP response, with JSON for Connect errors.
     ///
     /// # Errors
     ///
@@ -187,10 +226,15 @@ impl RequestError {
         output: &'a mut [u8],
     ) -> Result<WireResponse<'a>, ResponseError> {
         let (code, http) = match self {
-            Self::Method => (Code::Unimplemented, 405),
-            Self::Protocol(ProtocolError::ContentType) => (Code::InvalidArgument, 415),
-            Self::Procedure | Self::Protocol(ProtocolError::Encoding) => (Code::Unimplemented, 501),
-            Self::Deadline => (Code::DeadlineExceeded, 504),
+            Self::Method => (None, 405),
+            Self::Protocol(ProtocolError::ContentType) => (None, 415),
+            Self::Procedure => (Some(Code::Unimplemented), 404),
+            Self::Protocol(ProtocolError::Encoding) => (Some(Code::Unimplemented), 501),
+            Self::Deadline => (Some(Code::DeadlineExceeded), 504),
+            #[cfg(feature = "json")]
+            Self::Json(JsonError::Unavailable) => (None, 415),
+            #[cfg(feature = "json")]
+            Self::Json(_) => (Some(Code::InvalidArgument), 400),
             Self::BodyLimit
             | Self::Protocol(ProtocolError::Metadata(MetadataError::Limit))
             | Self::Decode(
@@ -198,13 +242,22 @@ impl RequestError {
                 | DecodeError::RecursionLimitExceeded
                 | DecodeError::ElementMemoryLimitExceeded
                 | DecodeError::UnknownFieldLimitExceeded,
-            ) => (Code::ResourceExhausted, 429),
-            Self::Protocol(_) | Self::Decode(_) => (Code::InvalidArgument, 400),
+            ) => (Some(Code::ResourceExhausted), 429),
+            Self::Protocol(_) | Self::Decode(_) => (Some(Code::InvalidArgument), 400),
         };
-        let mut status = Status::new(code);
-        status.message = Some(self.to_string());
-        let mut response = WireResponse::error(http, &status, limits, output, Metadata::default());
-        response.allow_post = matches!(self, Self::Method);
+        let response = if let Some(code) = code {
+            let mut status = Status::new(code);
+            status.message = Some(self.to_string());
+            WireResponse::error(http, &status, limits, output, Metadata::default())
+        } else {
+            WireResponse {
+                status: http,
+                body: &[],
+                media: None,
+                metadata: Metadata::default(),
+                allow_post: matches!(self, Self::Method),
+            }
+        };
         limits.check_headers(response.headers())?;
         Ok(response)
     }
@@ -248,18 +301,35 @@ impl<M: Message> Response<M> {
         output: &'a mut [u8],
         cache: &mut SizeCache,
     ) -> Result<WireResponse<'a>, ResponseError> {
+        self.encode_with(limits, output, PROTO, |message, output| {
+            Ok(binary::encode(
+                message,
+                output,
+                limits.max_response_bytes,
+                cache,
+            )?)
+        })
+    }
+
+    fn encode_with<'a>(
+        self,
+        limits: &Limits,
+        output: &'a mut [u8],
+        media: &'static str,
+        encode: impl FnOnce(&M, &mut [u8]) -> Result<usize, ResponseError>,
+    ) -> Result<WireResponse<'a>, ResponseError> {
         let metadata = self.metadata.into_unary_headers();
         let response = match self.message {
             Ok(message) => {
                 let mut response = WireResponse {
                     status: 200,
                     body: &[],
-                    media: PROTO,
+                    media: Some(media),
                     metadata,
                     allow_post: false,
                 };
                 limits.check_headers(response.headers())?;
-                let written = binary::encode(&message, output, limits.max_response_bytes, cache)?;
+                let written = encode(&message, output)?;
                 response.body = &output[..written];
                 return Ok(response);
             }
@@ -282,6 +352,10 @@ pub enum ResponseError {
     /// The response does not fit the body or caller storage budget.
     #[error(transparent)]
     Encode(#[from] binary::EncodeError),
+    /// The response could not be serialized as ProtoJSON within its limits.
+    #[cfg(feature = "json")]
+    #[error(transparent)]
+    Json(#[from] JsonError),
 }
 
 /// An encoded response for the server adapter to send.
@@ -290,7 +364,7 @@ pub struct WireResponse<'a> {
     pub status: u16,
     /// Complete unary HTTP body.
     pub body: &'a [u8],
-    media: &'static str,
+    media: Option<&'static str>,
     metadata: Metadata,
     allow_post: bool,
 }
@@ -318,21 +392,28 @@ impl<'a> WireResponse<'a> {
         Self {
             status: http,
             body: &output[..length],
-            media: JSON,
+            media: (length != 0).then_some(JSON),
             metadata,
             allow_post: false,
         }
     }
 
+    /// The response's content type, if present.
+    pub const fn content_type(&self) -> Option<&'static str> {
+        self.media
+    }
+
     /// HTTP fields to send, including prefixed trailing metadata.
     pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
-        [
-            Header::new("content-type", self.media.as_bytes()),
-            Header::new("accept-encoding", b"identity"),
-        ]
-        .into_iter()
-        .chain(self.allow_post.then_some(Header::new("allow", b"POST")))
-        .chain(self.metadata.iter())
+        self.media
+            .map(|media| Header::new("content-type", media.as_bytes()))
+            .into_iter()
+            .chain(core::iter::once(Header::new(
+                "accept-encoding",
+                b"identity",
+            )))
+            .chain(self.allow_post.then_some(Header::new("allow", b"POST")))
+            .chain(self.metadata.iter())
     }
 }
 
@@ -347,6 +428,8 @@ mod tests {
     use crate::transport::tests::{Fragmented, ready};
 
     const PATH: &str = "/demo.Echo/Call";
+    const ECHO: Method<StringValue, StringValue> = Method::new(PATH);
+    const EMPTY: Method<Empty, Empty> = Method::new(PATH);
     const PROTO_HEADERS: &[Header<'_>] = &[Header::new("content-type", b"application/proto")];
 
     #[test]
@@ -373,11 +456,13 @@ mod tests {
         let body = ready(request.read(&mut Fragmented(b"\x0a\x05hello"), &mut incoming)).unwrap();
         let state = Rc::new(Cell::new(0));
         let mut outgoing = [0; 7];
-        let reply = ready(request.handle::<StringValue, StringValue, _>(
+        let reply = ready(request.handle(
+            &ECHO,
             body,
             &mut outgoing,
             &mut SizeCache::new(),
-            async |view| {
+            async |message| {
+                let view = message.view().unwrap();
                 assert_eq!(view.value.as_ptr(), body[2..].as_ptr());
                 state.set(state.get() + 1);
                 let mut reply = Response::ok(StringValue {
@@ -407,7 +492,6 @@ mod tests {
         let limits = Limits::default();
         let mut out = [0; 256];
         for (method, path, extra, code, http) in [
-            ("GET", PATH, None, Code::Unimplemented, 405),
             ("POST", "bad path", None, Code::InvalidArgument, 400),
             (
                 "POST",
@@ -459,7 +543,27 @@ mod tests {
         }
         let metadata = [Header::new("content-type", b"text/plain")];
         let err = Request::prepare("POST", PATH, &metadata, &limits).unwrap_err();
-        assert_eq!(err.reply(&limits, &mut out).unwrap().status, 415);
+        let response = err.reply(&limits, &mut out).unwrap();
+        assert_eq!(response.status, 415);
+        assert!(response.body.is_empty());
+        assert_eq!(response.content_type(), None);
+        let err = Request::prepare("GET", PATH, PROTO_HEADERS, &limits).unwrap_err();
+        let response = err.reply(&limits, &mut out).unwrap();
+        assert_eq!(response.status, 405);
+        assert!(response.body.is_empty());
+        assert!(
+            response
+                .headers()
+                .any(|header| header == Header::new("allow", b"POST"))
+        );
+        let response = RequestError::Procedure.reply(&limits, &mut out).unwrap();
+        assert_eq!(response.status, 404);
+        assert_eq!(
+            serde_json::from_slice::<Status>(response.body)
+                .unwrap()
+                .code,
+            Code::Unimplemented
+        );
     }
 
     #[test]
@@ -471,20 +575,20 @@ mod tests {
         };
         let request = Request::prepare("POST", PATH, PROTO_HEADERS, &limits).unwrap();
         assert!(matches!(
-            request.decode::<Empty>(b"123"),
+            request.decode(&EMPTY, b"123"),
             Err(RequestError::BodyLimit)
         ));
         assert!(matches!(
-            request.decode::<StringValue>(b"\x0a\xff"),
+            request.decode(&ECHO, b"\x0a\xff"),
             Err(RequestError::Decode(_))
         ));
-        let empty = ready(request.handle::<Empty, Empty, _>(
-            b"",
-            &mut [],
-            &mut SizeCache::new(),
-            async |_| Response::ok(Empty::default()),
-        ))
-        .unwrap();
+        let empty =
+            ready(
+                request.handle(&EMPTY, b"", &mut [], &mut SizeCache::new(), async |_| {
+                    Response::ok(Empty::default())
+                }),
+            )
+            .unwrap();
         assert_eq!(empty.status, 200);
         assert!(empty.body.is_empty());
 
@@ -521,5 +625,6 @@ mod tests {
             .unwrap();
         assert_eq!(reply.status, 503);
         assert!(reply.body.is_empty());
+        assert_eq!(reply.content_type(), None);
     }
 }

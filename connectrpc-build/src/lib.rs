@@ -100,6 +100,16 @@ impl Config {
         self
     }
 
+    /// Attach ProtoJSON codecs to portable stubs under a consumer Cargo feature.
+    ///
+    /// Forward this feature to `connectrpc-portable/json` and generate Buffa
+    /// serde implementations for the same builds.
+    #[must_use]
+    pub fn portable_json_feature(mut self, feature: impl Into<String>) -> Self {
+        self.options.portable_json_feature = Some(feature.into());
+        self
+    }
+
     /// Add `.proto` files to compile.
     #[must_use]
     pub fn files(mut self, files: &[impl AsRef<Path>]) -> Self {

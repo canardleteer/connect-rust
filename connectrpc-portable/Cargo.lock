@@ -33,6 +33,8 @@ checksum = "b15b05c8418f1e200e406e5b19df97400dffa833e2450e4392c506896cbc97ac"
 dependencies = [
  "buffa",
  "bytes",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

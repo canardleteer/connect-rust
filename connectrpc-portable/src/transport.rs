@@ -10,6 +10,9 @@ pub enum TransportError<E> {
     /// The call deadline elapsed.
     #[error("call deadline elapsed")]
     Deadline,
+    /// A body ended before its HTTP framing was complete.
+    #[error("truncated HTTP body")]
+    Truncated,
     /// An adapter-specific failure, including an incomplete HTTP body.
     #[error("transport I/O failed")]
     Io(E),
@@ -24,9 +27,45 @@ pub trait BodyRead {
     /// The adapter's I/O error.
     type Error;
 
-    /// Read bytes into the supplied slice. Return zero at a complete
-    /// end-of-body, or an error if the HTTP framing was truncated.
+    /// Read bytes into the supplied slice. Return zero for an empty slice
+    /// or a complete end-of-body. Report truncated HTTP framing as an error.
     async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Self::Error>>;
+}
+
+/// Check a body reader against the length declared by the HTTP adapter.
+///
+/// Use when the adapter has validated the HTTP framing and an underlying
+/// read can return zero before all declared bytes arrive.
+pub struct FixedLength<R> {
+    reader: R,
+    remaining: usize,
+}
+
+impl<R> FixedLength<R> {
+    /// Wrap a reader beginning at the first byte of a fixed-length body.
+    pub const fn new(reader: R, length: usize) -> Self {
+        Self {
+            reader,
+            remaining: length,
+        }
+    }
+}
+
+impl<R: BodyRead> BodyRead for FixedLength<R> {
+    type Error = R::Error;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Self::Error>> {
+        let capacity = self.remaining.min(output.len());
+        if capacity == 0 {
+            return Ok(0);
+        }
+        let length = self.reader.read(&mut output[..capacity]).await?;
+        if length == 0 || length > capacity {
+            return Err(TransportError::Truncated);
+        }
+        self.remaining -= length;
+        Ok(length)
+    }
 }
 
 /// A writer for one HTTP body. The adapter applies HTTP framing and deadlines.
@@ -173,6 +212,21 @@ pub(crate) mod tests {
             ready(read_body(&mut Fragmented(b""), &mut [], 0)).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn fixed_length_rejects_an_early_eof() {
+        let mut output = [0; 4];
+        let mut complete = FixedLength::new(Fragmented(b"xyz"), 3);
+        assert_eq!(ready(complete.read(&mut [])).unwrap(), 0);
+        assert_eq!(ready(read_body(&mut complete, &mut output, 4)).unwrap(), 3);
+        assert_eq!(&output[..3], b"xyz");
+
+        let mut truncated = FixedLength::new(Fragmented(b"xyz"), 4);
+        assert!(matches!(
+            ready(read_body(&mut truncated, &mut output, 4)),
+            Err(BodyError::Transport(TransportError::Truncated))
+        ));
     }
 
     struct ShortWriter {

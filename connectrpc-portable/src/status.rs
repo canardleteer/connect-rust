@@ -108,6 +108,35 @@ impl Status {
             details: Vec::new(),
         }
     }
+
+    #[cfg(feature = "unary")]
+    pub(crate) fn from_wire(body: &[u8], fallback: Code) -> Self {
+        #[derive(Deserialize)]
+        struct WireStatus {
+            code: Option<String>,
+            message: Option<String>,
+            #[serde(default)]
+            details: Vec<ErrorDetail>,
+        }
+
+        match serde_json::from_slice::<WireStatus>(body) {
+            Ok(received) => Self {
+                code: received
+                    .code
+                    .as_deref()
+                    .and_then(|name| {
+                        Code::deserialize(serde::de::value::StrDeserializer::<
+                            serde::de::value::Error,
+                        >::new(name))
+                        .ok()
+                    })
+                    .unwrap_or(fallback),
+                message: received.message,
+                details: received.details,
+            },
+            Err(_) => Self::new(fallback),
+        }
+    }
 }
 
 impl fmt::Display for Status {
@@ -177,6 +206,24 @@ mod tests {
         );
         assert!(serde_json::from_slice::<Status>(br#"{"code":null}"#).is_err());
         assert!(serde_json::from_slice::<Status>(b"{}").is_err());
+    }
+
+    #[cfg(feature = "unary")]
+    #[test]
+    fn http_fallback_preserves_json_error_information() {
+        for body in [
+            br#"{"message":"oops"}"#.as_slice(),
+            br#"{"code":null,"message":"oops"}"#,
+            br#"{"code":"future_error","message":"oops"}"#,
+        ] {
+            let status = Status::from_wire(body, Code::Unavailable);
+            assert_eq!(status.code, Code::Unavailable);
+            assert_eq!(status.message.as_deref(), Some("oops"));
+        }
+        assert_eq!(
+            Status::from_wire(b"no JSON", Code::Unimplemented),
+            Status::new(Code::Unimplemented)
+        );
     }
 
     #[test]

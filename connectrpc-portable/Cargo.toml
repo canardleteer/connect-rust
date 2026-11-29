@@ -25,4 +25,4 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2", default-features = false }
 
 [dev-dependencies]
-buffa-types = { version = "0.9.2", default-features = false }
+buffa-types = { version = "0.9.2", default-features = false, features = ["json"] }

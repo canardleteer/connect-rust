@@ -47,17 +47,27 @@ pub(super) fn generate_file(
             let input = resolver.rust_type(method.input_type.as_deref().unwrap_or(""), package)?;
             let response =
                 resolver.rust_type(method.output_type.as_deref().unwrap_or(""), package)?;
-            descriptors.extend(quote! {
+            let declaration = quote! {
                 /// Procedure path and message types.
-                pub const #descriptor: ::connectrpc_portable::unary::Method<#input, #response> =
-                    ::connectrpc_portable::unary::Method::new(#path);
-            });
+                pub const #descriptor: ::connectrpc_portable::unary::Method<#input, #response>
+            };
+            let constructor = quote! { ::connectrpc_portable::unary::Method::new(#path) };
+            if let Some(feature) = &batch.portable_json_feature {
+                descriptors.extend(quote! {
+                    #[cfg(feature = #feature)]
+                    #declaration = #constructor.with_json();
+                    #[cfg(not(feature = #feature))]
+                    #declaration = #constructor;
+                });
+            } else {
+                descriptors.extend(quote! { #declaration = #constructor; });
+            }
             handlers.extend(quote! {
                 /// Handle one decoded unary request.
                 async fn #method_ident(
                     &self,
                     context: &::connectrpc_portable::unary::Request<'_>,
-                    message: <#input as ::buffa::HasMessageView>::View<'_>,
+                    message: ::connectrpc_portable::unary::Decoded<'_, #input>,
                 ) -> ::connectrpc_portable::unary::Response<#response>;
             });
             calls.extend(quote! {
@@ -75,8 +85,9 @@ pub(super) fn generate_file(
                 }
             });
             dispatch.extend(quote! {
-                #path => request.handle::<#input, #response, _>(
-                    _body, output, _cache, |message| #trait_name::#method_ident(&self.0, request, message),
+                #path => request.handle(
+                    &#descriptor, _body, output, _cache,
+                    |message| #trait_name::#method_ident(&self.0, request, message),
                 ).await,
             });
         }

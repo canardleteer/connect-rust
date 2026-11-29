@@ -1,0 +1,125 @@
+# Portable Connect RPC
+
+`connectrpc-portable` provides unary Connect POST clients and servers for
+Rust 1.100 targets with `core` and `alloc`. It uses identity encoding and
+supports binary protobuf and optional message ProtoJSON. The HTTP adapter
+supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
+serve a call in one task with a handler that borrows local state.
+
+The default `unary` feature enables the generated client and server APIs.
+With default features disabled the crate exposes the codecs, scratch storage,
+limits, and status types. The `json` feature adds ProtoJSON message support.
+Connect status bodies use JSON in both unary builds. This profile covers unary
+POSTs. Streaming, GET, compression, TLS setup, gRPC, and gRPC-Web are outside
+the current portable API.
+
+## Generate bindings
+
+Point the consumer at the `connectrpc-portable` package and use
+`buffa` and `buffa-types` with their default features disabled. In a binary
+consumer using `connectrpc-build`, select the profile in `build.rs`.
+
+```rust,ignore
+connectrpc_build::Config::new()
+    .profile(connectrpc_build::Profile::Portable)
+    .generate_json(false)
+    .files(&["proto/example/v1/echo.proto"])
+    .includes(&["proto"])
+    .include_file("proto.rs")
+    .compile()?;
+```
+
+For split generation, run the Buffa plugins to generate messages and views,
+then pass `profile=portable` and the message module mapping to
+`protoc-gen-connect-rust`. These are the options for the Connect plugin in
+`buf.gen.yaml`.
+
+```yaml
+opt: [profile=portable, "buffa_module=crate::proto"]
+```
+
+To use ProtoJSON, define a consumer Cargo feature forwarding to
+`connectrpc-portable/json` and `buffa-types/json` when the schema uses
+well-known types. Generate Buffa serde implementations when that feature
+is active, and pass its name to `Config::portable_json_feature("json")`
+or `portable_json_feature=json` in the plugin options. Each generated
+method descriptor then includes the message codec for that build.
+
+## Drive an exchange
+
+The generated client wraps `unary::Client::new(adapter, limits)`.
+Supply a request message, `CallOptions`, and `ClientBuffers` to a typed
+method. `CallOptions::codec` defaults to protobuf. A client adapter
+implements `ClientTransport::exchange` by sending a POST using the
+`WireRequest` fields, passing the final response head to
+`ResponseReceiver::set_head`, then reading the body through
+`ResponseReceiver::read`. A body reader reports zero at the end of a
+complete HTTP body and reports truncated HTTP framing as a transport
+error. The adapter applies the timeout across the exchange and owns the
+connection disposition when the future is dropped.
+
+On the server, pass the method, procedure path, and HTTP headers to
+`Request::prepare`. Start the adapter's remaining deadline before
+reading the body and drive the generated server's `dispatch` future
+within that budget. `Request::read` assembles short reads into contiguous
+caller storage. `dispatch` selects the handler and returns an encoded
+`WireResponse`. Send its status and headers followed by its body.
+`transport::write_body` handles short writes and signals end-of-body.
+Use `RequestError::reply` for preflight rejections. Forward its headers
+as supplied, including when an empty HTTP rejection omits a content
+type. Zero wire timeouts are rejected before dispatch. Larger timeouts
+must fit in ten decimal digits. Apply checked arithmetic when converting
+this budget to adapter ticks or absolute deadlines.
+
+Handlers receive `Decoded::Binary` with a view tied to input storage or
+`Decoded::Json` with an owned message. `Decoded::into_owned` lets a
+message outlive the buffers. If an adapter already holds a `Bytes`
+allocation, `binary::decode_owned` can keep that backing with Buffa's
+owned-view handle. That handle retains the full backing until it is
+dropped. Copy individual fields into their own storage when they must
+outlive a larger backing allocation.
+
+## Limits and storage
+
+`Limits` defaults to 8 KiB in each message direction, 4 KiB for error
+bodies, and 32 fields or 2 KiB of combined header names and values.
+Configure matching wire limits in the HTTP parser before handing headers
+to the runtime. `Metadata` preserves repeated fields and provides
+unpadded base64 encoding and extraction for names ending in `-bin`.
+Unary trailing metadata uses the `trailer-` header prefix on the wire.
+
+Pass fixed slices or use `Scratch::new_in` with a caller-selected
+allocator for reusable scratch. A scratch buffer keeps its acquired
+capacity until drop. Binary encoding bounds writes and a reused
+`buffa::SizeCache` retains sizing storage for nested messages.
+
+**Firmware supplies the global allocator.** Buffa maps, repeated and
+nested values, and sizing-cache spills can allocate. Buffa's binary
+element budget applies to selected decoded elements. Generated ProtoJSON
+uses serde's recursion guard and the wire-byte cap. Buffa's binary budgets
+apply to protobuf decoding. The alloc-only
+JSON serializer creates a temporary global buffer before its length is
+checked. Global-heap exhaustion can terminate firmware independently of
+the recoverable errors from a custom scratch allocator. Configure
+Buffa's JSON options and `Any` type registry at application startup.
+
+## Unary failures
+
+The adapter can reuse a connection after a complete exchange when its
+HTTP framing allows it. When the input was abandoned early, drain within
+adapter limits or retire the connection. When a write was incomplete,
+retire the connection or reset the affected stream if the transport
+supports that operation.
+
+| Trigger | Local result and peer-visible behavior | Storage and connection |
+| --- | --- | --- |
+| Body exceeds a wire limit | Client encoding returns a wire-limit error before sending. A server rejecting a request body can reply with `resource_exhausted` (429). A client that exceeds its response limit gets `BodyError::Limit`. | Release the partial body borrow. Apply early-input cleanup when unread bytes remain. |
+| Receive or encode slice is too short | Body or encode error identifies caller capacity. Server-side send failure leaves the adapter with the choice of a bounded error response before sending or closing the call. | Slices stay with the caller. Oversized encodes leave output untouched. |
+| Custom scratch allocation fails | `ScratchError::Allocation`. The adapter can fail locally or map it to an RPC status before sending. | Previously acquired scratch stays usable until drop. |
+| Binary decode budget or malformed protobuf | Server maps exceeded decode budgets to `resource_exhausted` and malformed protobuf to `invalid_argument` (400). Client reports a Buffa decode error after reading the response. | Decoded data and the body borrow are released on return. |
+| Invalid ProtoJSON | Server replies with `invalid_argument`. Client reports a ProtoJSON decode error. | JSON parse temporaries are released when parsing returns. |
+| Unsupported content encoding, media type, or HTTP method | Server advertises identity and replies with `unimplemented` (501) for unsupported encoding. Unsupported media and methods receive empty HTTP 415 and HTTP 405 responses, respectively. Client reports a protocol error for an unsupported encoding or a mismatched success media type. | These checks can run before body reads. The adapter handles unread bytes. |
+| Unknown procedure | Server replies with `unimplemented` (404). | Release request storage and finish the rejection response. |
+| Deadline or cancellation | Adapter reports `TransportError::Deadline` or `Canceled`. A zero timeout receives `deadline_exceeded` (504). | The expired future and its borrows are released. Apply the transport's cleanup rules. |
+| Transport loss or partial body | Adapter reports `TransportError::Io` or `Truncated` before message decoding. | Reclaim storage and close the affected connection or stream. |
+| Error JSON exceeds the error body budget | Server sends the code alone when it fits. Otherwise it sends the HTTP status with an empty body and the client uses the HTTP fallback mapping. | Caller output stays bounded. A complete response can leave the connection reusable. |
