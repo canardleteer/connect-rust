@@ -6,18 +6,23 @@
 mod client;
 mod end_stream;
 mod server;
+mod upload;
 
 #[cfg(feature = "json")]
 pub use crate::codec::JsonError;
 pub use crate::{
     codec::{Codec, Decoded},
-    protocol::{CallOptions, Method, ProtocolError},
+    protocol::{CallOptions, Method, ProtocolError, Response},
 };
 pub use client::{Client, ClientTransport, ResponseHead, ServerStream, WireRequest};
 pub use end_stream::{EndStream, EndStreamError};
 pub use server::{
-    Request, RequestError, ResponseHead as WireResponseHead, ResponseWriter, ServerBuffers,
-    ServerTransport,
+    Request, RequestError, RequestStream, ResponseHead as WireResponseHead, ResponseWriter,
+    ServerBuffers, ServerTransport,
+};
+pub use upload::{
+    ClientStreamTransport, ConnectionDisposition, RequestBody, RequestCompletion, RequestSource,
+    UploadBuffers, UploadReply, UploadRequest, UploadResponse,
 };
 
 use buffa::{HasMessageView, Message, SizeCache};
@@ -42,6 +47,12 @@ pub enum CallError<E> {
     /// A server-streaming request lacked its single message or had extra bytes.
     #[error("server streaming requires exactly one request message")]
     RequestCount,
+    /// A successful client-streaming response must contain one message.
+    #[error("client streaming requires exactly one response message")]
+    ResponseCount,
+    /// The caller's request source stopped with an application error.
+    #[error("request source failed: {0}")]
+    Source(Status),
     /// Envelope framing, body I/O, or terminal JSON failed.
     #[error(transparent)]
     Envelope(#[from] EnvelopeError<E>),
@@ -176,6 +187,9 @@ pub enum EnvelopeError<E> {
     /// A request contained an end-stream envelope.
     #[error("unexpected Connect end-stream envelope in request")]
     UnexpectedEnd,
+    /// A further data envelope arrived when the response terminal was expected.
+    #[error("expected a Connect end-stream envelope after the response message")]
+    ExpectedEnd,
     /// The terminal response failed to encode or decode.
     #[error(transparent)]
     EndStream(#[from] EndStreamError),
@@ -228,6 +242,29 @@ impl EnvelopeReader {
         receive: &'a mut [u8],
         limits: &Limits,
     ) -> Result<Option<Frame<'a>>, EnvelopeError<R::Error>> {
+        self.read_frame(body, receive, limits, false).await
+    }
+
+    async fn terminal<R: BodyRead>(
+        &mut self,
+        body: &mut R,
+        receive: &mut [u8],
+        limits: &Limits,
+    ) -> Result<EndStream, EnvelopeError<R::Error>> {
+        match self.read_frame(body, receive, limits, true).await? {
+            Some(Frame::End(end)) => Ok(end),
+            Some(Frame::Message(_)) => Err(EnvelopeError::ExpectedEnd),
+            None => Err(EnvelopeError::MissingEnd),
+        }
+    }
+
+    async fn read_frame<'a, R: BodyRead>(
+        &mut self,
+        body: &mut R,
+        receive: &'a mut [u8],
+        limits: &Limits,
+        terminal_only: bool,
+    ) -> Result<Option<Frame<'a>>, EnvelopeError<R::Error>> {
         match self.state {
             State::Finished => return Ok(None),
             State::Interrupted => return Err(EnvelopeError::Closed),
@@ -246,6 +283,9 @@ impl EnvelopeReader {
             return Err(EnvelopeError::Compression);
         }
         let terminal = flags & END_STREAM != 0;
+        if terminal_only && !terminal {
+            return Err(EnvelopeError::ExpectedEnd);
+        }
         if terminal && self.direction == Direction::Request {
             return Err(EnvelopeError::UnexpectedEnd);
         }

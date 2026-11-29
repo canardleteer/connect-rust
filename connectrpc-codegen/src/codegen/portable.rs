@@ -12,8 +12,8 @@ pub(super) fn is_unary(method: &MethodDescriptorProto) -> bool {
     !method.client_streaming.unwrap_or(false) && !method.server_streaming.unwrap_or(false)
 }
 
-pub(super) fn is_server_streaming(method: &MethodDescriptorProto) -> bool {
-    !method.client_streaming.unwrap_or(false) && method.server_streaming.unwrap_or(false)
+pub(super) fn is_streaming(method: &MethodDescriptorProto) -> bool {
+    method.client_streaming.unwrap_or(false) != method.server_streaming.unwrap_or(false)
 }
 
 fn method_descriptor(
@@ -203,12 +203,9 @@ fn generate_streaming(
     let mut descriptors = TokenStream::new();
     let mut handlers = TokenStream::new();
     let mut calls = TokenStream::new();
+    let mut uploads = TokenStream::new();
     let mut dispatch = TokenStream::new();
-    for method in service
-        .method
-        .iter()
-        .filter(|method| is_server_streaming(method))
-    {
+    for method in service.method.iter().filter(|method| is_streaming(method)) {
         let name = method.name.as_deref().unwrap_or("");
         let method_ident = make_field_ident(&name.to_snake_case());
         let descriptor = method_spec_const_ident(service, name);
@@ -224,6 +221,42 @@ fn generate_streaming(
             quote! { #stream::Method::new(#path) },
             batch.portable_json_feature.as_deref(),
         ));
+        if method.client_streaming.unwrap_or(false) {
+            handlers.extend(quote! {
+                /// Read streamed requests and return one response.
+                async fn #method_ident<__Transport: #stream::ServerTransport>(
+                    &self,
+                    context: &#stream::Request<'_>,
+                    requests: &mut #stream::RequestStream<'_, #input, __Transport>,
+                ) -> ::core::result::Result<
+                    #stream::Response<#output>,
+                    #stream::CallError<<__Transport as #body_read>::Error>,
+                >;
+            });
+            uploads.extend(quote! {
+                /// Stream requests and await the single response.
+                pub async fn #method_ident<'receive>(
+                    &mut self,
+                    source: impl #stream::RequestSource<#input>,
+                    options: #stream::CallOptions<'_>,
+                    buffers: #stream::UploadBuffers<'_, 'receive>,
+                ) -> ::core::result::Result<
+                    #stream::UploadReply<'receive, #output>,
+                    #stream::CallError<T::Error>,
+                > {
+                    self.0.client_stream(&#descriptor, source, options, buffers).await
+                }
+            });
+            dispatch.extend(quote! {
+                #path => request.handle_client_stream(
+                    &#descriptor, transport, buffers,
+                    async |requests| {
+                        #trait_name::#method_ident(&self.0, request, requests).await
+                    },
+                ).await,
+            });
+            continue;
+        }
         handlers.extend(quote! {
             /// Serve the request and send responses as they become available.
             async fn #method_ident<__Transport: #stream::ServerTransport>(
@@ -307,6 +340,12 @@ fn generate_streaming(
         #client_gate
         impl<T: #stream::ClientTransport> #client_name<T> {
             #calls
+        }
+
+        #gate
+        #client_gate
+        impl<T: #stream::ClientStreamTransport> #client_name<T> {
+            #uploads
         }
     })
 }

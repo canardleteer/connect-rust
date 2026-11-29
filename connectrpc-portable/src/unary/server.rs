@@ -5,9 +5,9 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache};
 
 #[cfg(feature = "json")]
 use super::JsonError;
-use super::{Codec, Decoded, Method, ProtocolError};
+use super::{Codec, Decoded, Method, ProtocolError, Response};
 use crate::{
-    Code, Header, Limits, Metadata, MetadataError, ReplyMetadata, Status, Timeout, binary,
+    Code, Header, Limits, Metadata, MetadataError, Status, Timeout, binary,
     metadata::{reserved, validate_custom},
     protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, read_body},
@@ -253,32 +253,6 @@ impl RequestError {
         };
         limits.check_headers(response.headers())?;
         Ok(response)
-    }
-}
-
-/// An application result with leading and trailing metadata.
-pub struct Response<M> {
-    /// An owned reply or an error supplied by the handler.
-    pub message: Result<M, Status>,
-    /// Application metadata for either result.
-    pub metadata: ReplyMetadata,
-}
-
-impl<M> Response<M> {
-    /// Construct a success with empty metadata.
-    pub fn ok(message: M) -> Self {
-        Self {
-            message: Ok(message),
-            metadata: ReplyMetadata::default(),
-        }
-    }
-
-    /// Construct a failure with empty metadata.
-    pub fn error(status: Status) -> Self {
-        Self {
-            message: Err(status),
-            metadata: ReplyMetadata::default(),
-        }
     }
 }
 

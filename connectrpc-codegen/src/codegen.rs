@@ -1683,7 +1683,7 @@ fn check_module_collisions(
     let package = file.package.as_deref().unwrap_or("");
     let profile = batch.profile;
     let emit_streaming = batch.portable_streaming_feature.is_some()
-        && service.method.iter().any(portable::is_server_streaming);
+        && service.method.iter().any(portable::is_streaming);
     let types = idents
         .types()
         .filter(|ident| {
@@ -1723,7 +1723,7 @@ fn check_module_collisions(
         .filter(|method| {
             profile == Profile::Hosted
                 || portable::is_unary(method)
-                || (emit_streaming && portable::is_server_streaming(method))
+                || (emit_streaming && portable::is_streaming(method))
         })
         .map(|m| {
             let method_name = m.name.as_deref().unwrap_or("");
@@ -2940,10 +2940,12 @@ mod tests {
 
     #[test]
     fn portable_streaming_respects_generation_features() {
-        let mut file = minimal_file_with_methods("fixture.nested", &["Ping", "Watch", "Talk"]);
+        let mut file =
+            minimal_file_with_methods("fixture.nested", &["Ping", "Watch", "Collect", "Talk"]);
         file.service[0].method[1].server_streaming = Some(true);
-        file.service[0].method[2].server_streaming = Some(true);
         file.service[0].method[2].client_streaming = Some(true);
+        file.service[0].method[3].server_streaming = Some(true);
+        file.service[0].method[3].client_streaming = Some(true);
         let request = CodeGeneratorRequest {
             proto_file: vec![file],
             file_to_generate: vec!["ping.proto".into()],
@@ -2958,6 +2960,8 @@ mod tests {
         assert!(code.contains("#[cfg(feature = \"endpoint-stream\")]"));
         assert!(code.contains("::connectrpc_portable::streaming::Method"));
         assert!(code.contains("/fixture.nested.PingService/Watch"));
+        assert!(code.contains("/fixture.nested.PingService/Collect"));
+        assert!(code.contains("::connectrpc_portable::streaming::RequestSource"));
         assert!(code.contains("pub struct PingServiceStreamingClient"));
         assert!(!code.contains("/fixture.nested.PingService/Talk"));
         assert!(!code.contains("::std::"));

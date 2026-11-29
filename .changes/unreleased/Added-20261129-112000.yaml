@@ -2,6 +2,6 @@ kind: Added
 body: |-
     Add the independent `connectrpc-portable/streaming` feature for
     incremental Connect envelopes with caller-provided storage and
-    bounded terminal JSON and metadata. Opt in to generated
-    server-streaming clients and servers through the portable profile.
+    bounded terminal JSON and metadata. Opt in to generated server
+    streaming and client streaming through the portable profile.
 time: 2026-11-29T11:20:00.000000000+00:00

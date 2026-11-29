@@ -2,7 +2,7 @@ use core::marker::PhantomData;
 
 #[cfg(feature = "json")]
 use crate::codec::JsonCodec;
-use crate::{Header, MetadataError, Timeout, codec::Codec};
+use crate::{Header, MetadataError, ReplyMetadata, Status, Timeout, codec::Codec};
 
 pub(crate) const PROTO: &str = "application/proto";
 pub(crate) const JSON: &str = "application/json";
@@ -16,6 +16,32 @@ pub struct CallOptions<'a> {
     pub headers: &'a [Header<'a>],
     /// A finite budget for connecting, sending and receiving the response.
     pub timeout: Option<Timeout>,
+}
+
+/// An application result with leading and trailing metadata.
+pub struct Response<M> {
+    /// An owned reply or an error supplied by the handler.
+    pub message: Result<M, Status>,
+    /// Application metadata for either result.
+    pub metadata: ReplyMetadata,
+}
+
+impl<M> Response<M> {
+    /// Construct a success with empty metadata.
+    pub fn ok(message: M) -> Self {
+        Self {
+            message: Ok(message),
+            metadata: ReplyMetadata::default(),
+        }
+    }
+
+    /// Construct a failure with empty metadata.
+    pub fn error(status: Status) -> Self {
+        Self {
+            message: Err(status),
+            metadata: ReplyMetadata::default(),
+        }
+    }
 }
 
 /// A generated procedure path and its request and response types.

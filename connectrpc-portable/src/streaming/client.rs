@@ -3,11 +3,11 @@ use alloc::string::ToString;
 use buffa::{HasMessageView, Message, SizeCache};
 
 use super::{
-    CallError, CallOptions, Codec, Decoded, Direction, EnvelopeError, EnvelopeReader,
+    CallError, CallOptions, Codec, Decoded, Direction, EndStream, EnvelopeError, EnvelopeReader,
     EnvelopeWriter, Frame, MessageCodec, Method, ProtocolError, State,
 };
 use crate::{
-    Code, Header, Limits, Metadata, Status, Timeout,
+    Code, Header, Limits, Metadata, ReplyMetadata, Status, Timeout,
     metadata::{reserved, validate_custom},
     protocol::{JSON, check_encoding, check_path, has_media, header},
     transport::{BodyRead, BodyWrite, read_body},
@@ -59,6 +59,31 @@ impl WireRequest<'_> {
     }
 }
 
+impl<'a> WireRequest<'a> {
+    pub(super) fn prepare(
+        path: &'a str,
+        options: CallOptions<'a>,
+        timeout_text: Option<&'a str>,
+        limits: &'a Limits,
+    ) -> Result<Self, ProtocolError> {
+        check_path(path)?;
+        let request = Self {
+            path,
+            timeout: options.timeout,
+            payload: &[],
+            limits,
+            codec: options.codec,
+            timeout_text,
+            metadata: options.headers,
+        };
+        limits.check_headers(request.headers())?;
+        for field in options.headers {
+            validate_custom(*field)?;
+        }
+        Ok(request)
+    }
+}
+
 /// Supplies a streaming response body after sending one request.
 ///
 /// The response body owns or borrows the underlying HTTP exchange. Apply
@@ -95,7 +120,32 @@ pub struct ResponseHead<'a> {
     received: Option<ReceivedHead>,
 }
 
-impl ResponseHead<'_> {
+impl<'a> ResponseHead<'a> {
+    pub(super) const fn new(limits: &'a Limits, expected_codec: Codec) -> Self {
+        Self {
+            limits,
+            expected_codec,
+            received: None,
+        }
+    }
+
+    pub(super) fn into_stream<M, R>(
+        self,
+        codec: MessageCodec<'a, M>,
+        body: R,
+    ) -> Result<ServerStream<'a, M, R>, ProtocolError> {
+        let head = self.received.ok_or(ProtocolError::ResponseState)?;
+        Ok(ServerStream {
+            body,
+            head,
+            limits: self.limits,
+            codec,
+            reader: EnvelopeReader::new(Direction::Response),
+            trailers: None,
+            state: State::Open,
+        })
+    }
+
     /// Supply the final response status and HTTP headers.
     ///
     /// # Errors
@@ -131,8 +181,8 @@ impl ResponseHead<'_> {
 
 /// Typed streaming calls over a portable HTTP adapter.
 pub struct Client<T> {
-    transport: T,
-    limits: Limits,
+    pub(super) transport: T,
+    pub(super) limits: Limits,
 }
 
 impl<T> Client<T> {
@@ -165,23 +215,13 @@ impl<T: ClientTransport> Client<T> {
         send: &mut [u8],
         cache: &mut SizeCache,
     ) -> Result<ServerStream<'a, Out, T::Body<'a>>, CallError<T::Error>> {
-        check_path(method.path())?;
         let timeout_text = options.timeout.map(|timeout| timeout.to_string());
-        let mut request = WireRequest {
-            path: method.path(),
-            timeout: options.timeout,
-            payload: &[],
-            limits: &self.limits,
-            codec: options.codec,
-            timeout_text: timeout_text.as_deref(),
-            metadata: options.headers,
-        };
-        self.limits
-            .check_headers(request.headers())
-            .map_err(ProtocolError::from)?;
-        for field in options.headers {
-            validate_custom(*field).map_err(ProtocolError::from)?;
-        }
+        let mut request = WireRequest::prepare(
+            method.path(),
+            options,
+            timeout_text.as_deref(),
+            &self.limits,
+        )?;
         let length = method.request_codec(options.codec).encode(
             message,
             send,
@@ -189,22 +229,9 @@ impl<T: ClientTransport> Client<T> {
             cache,
         )?;
         request.payload = &send[..length];
-        let mut head = ResponseHead {
-            limits: &self.limits,
-            expected_codec: options.codec,
-            received: None,
-        };
+        let mut head = ResponseHead::new(&self.limits, options.codec);
         let body = self.transport.exchange(request, &mut head).await?;
-        let head = head.received.ok_or(ProtocolError::ResponseState)?;
-        Ok(ServerStream {
-            body,
-            head,
-            limits: &self.limits,
-            codec: method.response_codec(options.codec),
-            reader: EnvelopeReader::new(Direction::Response),
-            trailers: None,
-            state: State::Open,
-        })
+        Ok(head.into_stream(method.response_codec(options.codec), body)?)
     }
 }
 
@@ -233,6 +260,17 @@ impl<M, R> ServerStream<'_, M, R> {
     /// Recover the response body adapter to dispose of any HTTP framing.
     pub fn into_body(self) -> R {
         self.body
+    }
+
+    pub(super) fn into_parts(self) -> (R, u16, ReplyMetadata) {
+        (
+            self.body,
+            self.head.status,
+            ReplyMetadata {
+                headers: self.head.headers,
+                trailers: self.trailers.unwrap_or_default(),
+            },
+        )
     }
 }
 
@@ -276,17 +314,39 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
                 Ok(Some(message))
             }
             Some(Frame::End(end)) => {
-                self.trailers = Some(end.metadata);
-                if let Some(status) = end.error {
-                    return Err(CallError::Remote {
-                        status,
-                        http_status: 200,
-                    });
-                }
-                self.state = State::Finished;
+                self.record_end(end)?;
                 Ok(None)
             }
             None => Err(EnvelopeError::MissingEnd.into()),
         }
+    }
+
+    pub(super) async fn terminal(&mut self, scratch: &mut [u8]) -> Result<(), CallError<R::Error>> {
+        if self.state != State::Open {
+            return Err(EnvelopeError::Closed.into());
+        }
+        self.state = State::Interrupted;
+        let end = match self
+            .reader
+            .terminal(&mut self.body, scratch, self.limits)
+            .await
+        {
+            Ok(end) => end,
+            Err(EnvelopeError::ExpectedEnd) => return Err(CallError::ResponseCount),
+            Err(error) => return Err(error.into()),
+        };
+        self.record_end(end)
+    }
+
+    fn record_end(&mut self, end: EndStream) -> Result<(), CallError<R::Error>> {
+        self.trailers = Some(end.metadata);
+        if let Some(status) = end.error {
+            return Err(CallError::Remote {
+                status,
+                http_status: 200,
+            });
+        }
+        self.state = State::Finished;
+        Ok(())
     }
 }

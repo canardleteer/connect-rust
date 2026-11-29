@@ -8,7 +8,7 @@ serve a call in one task with a handler that borrows local state.
 
 The default `unary` feature enables the generated client and server APIs.
 The independent `streaming` feature enables Connect envelope framing and
-server-streaming clients and servers.
+server-streaming and client-streaming clients and servers.
 With both disabled the crate exposes binary codecs, scratch storage,
 limits, and status types. The `json` feature adds ProtoJSON message support.
 Connect status bodies and terminal responses use JSON in all profiles.
@@ -190,3 +190,39 @@ writes.
 | A response message cannot fit in send scratch | The handler gets a local encode or storage error before starting that message. It may send a smaller message or return a terminal error. |
 | The peer fails after producing messages | The client receives the available messages and then a remote error from `next`. Leading and terminal metadata remain accessible until the reader is dropped. |
 | The peer disappears or a pending read or write is canceled | The adapter interrupts the I/O future and disposes of its exchange. Dropping the stream releases its borrowed scratch. Reuse depends on the adapter's HTTP framing state. |
+
+## Client-streaming procedures
+
+The same generation settings expose client-streaming methods on the
+streaming client, server, and handler trait. Supply a `RequestSource`
+and `UploadBuffers` to a typed client method. The source produces one
+owned message at a time. Returning `None` finishes the request HTTP
+body. The send slice is reused for each message and then for decoding
+the response terminal. The response message borrows the separate
+receive slice for binary protobuf.
+
+A `ClientStreamTransport` polls `RequestBody::send` alongside its
+response-head reader. On early completion, drop the send future and
+return the received response. `UploadReply::request` reports
+`HalfClosed` or `PeerFinished`. The final `UploadResponse::complete`
+reports the connection disposition chosen by the adapter. The reply
+contains the peer's status or message and both sets of metadata.
+
+A handler reads `RequestStream::next` and finishes using each borrowed
+message before reading another. It can return a response before HTTP
+end-of-body. The response head reports whether the request ended so
+the adapter can retire the connection or complete its framing within
+its cleanup limits. A successful upload response has one message
+followed by a terminal envelope. A remote error can arrive directly
+in the terminal.
+
+| Client-streaming trigger | Result and cleanup |
+| --- | --- |
+| Source ends | The writer half-closes by completing HTTP framing. A complete response can leave a reusable connection. |
+| Source returns a status | The call returns `CallError::Source`. The adapter disposes of the incomplete request. |
+| The server replies early | The send future and its current message are dropped. An HTTP/1.1 adapter can retire the connection after delivering the reply. |
+| An upload has a pending read or write when canceled | Drop the exchange to release its source and borrowed storage. The adapter retires or cleans up the affected transport. |
+| A successful upload reply contains zero or multiple messages | The call returns `CallError::ResponseCount` and releases the response reader. |
+
+Portable streaming qualification covers server and client streaming over
+HTTP/1.1. Bidirectional HTTP/2 has a separate qualification gate.

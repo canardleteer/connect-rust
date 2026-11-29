@@ -5,7 +5,7 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache};
 
 use super::{
     CallError, Codec, Decoded, Direction, EndStream, EnvelopeError, EnvelopeReader, EnvelopeWriter,
-    Frame, MessageCodec, Method, ProtocolError,
+    Frame, MessageCodec, Method, ProtocolError, Response, State,
 };
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, Status, Timeout,
@@ -127,15 +127,13 @@ impl<'a> Request<'a> {
         } else {
             Some(self.read_one(method, transport, buffers.receive).await)
         };
-        let mut response = ResponseWriter {
+        let mut response = self.responder(
             transport,
-            limits: self.limits,
-            codec: method.response_codec(self.codec),
-            send: buffers.send,
-            cache: buffers.size_cache,
-            head: HeadState::Unsent,
-            writer: EnvelopeWriter::new(Direction::Response),
-        };
+            buffers.send,
+            buffers.size_cache,
+            method.response_codec(self.codec),
+            input.as_ref().is_some_and(Result::is_ok),
+        );
         let end = match input {
             None => EndStream {
                 error: Some(Status::new(Code::DeadlineExceeded)),
@@ -157,6 +155,104 @@ impl<'a> Request<'a> {
         response.finish(&end).await
     }
 
+    /// Dispatch a client-streaming request and send its single final response.
+    ///
+    /// The handler may finish before request EOF. The response head
+    /// reports that fact to the adapter for connection cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local response, codec, or transport failure.
+    pub async fn handle_client_stream<In, Out, T>(
+        &self,
+        method: &Method<In, Out>,
+        transport: &mut T,
+        buffers: ServerBuffers<'_, '_>,
+        handler: impl AsyncFnOnce(
+            &mut RequestStream<'_, In, T>,
+        ) -> Result<Response<Out>, CallError<<T as BodyRead>::Error>>,
+    ) -> Result<(), CallError<<T as BodyRead>::Error>>
+    where
+        In: HasMessageView,
+        Out: Message,
+        T: ServerTransport,
+    {
+        #[cfg(feature = "json")]
+        if self.codec == Codec::Json && method.json_request.is_none() {
+            return RequestError::Protocol(ProtocolError::ContentType)
+                .respond(transport, self.limits)
+                .await;
+        }
+        let (result, request_complete) = {
+            let mut inbound = RequestStream {
+                transport,
+                limits: self.limits,
+                codec: method.request_codec(self.codec),
+                receive: buffers.receive,
+                framing: EnvelopeReader::new(Direction::Request),
+                state: State::Open,
+            };
+            let result = if self.timeout.is_some_and(|time| time.duration().is_zero()) {
+                Ok(Response::error(Status::new(Code::DeadlineExceeded)))
+            } else {
+                handler(&mut inbound).await
+            };
+            (result, inbound.is_half_closed())
+        };
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                let Some(code) = request_failure_code(&error) else {
+                    return Err(error);
+                };
+                let mut status = Status::new(code);
+                status.message = Some(error.to_string());
+                Response::error(status)
+            }
+        };
+        let mut writer = self.responder(
+            transport,
+            buffers.send,
+            buffers.size_cache,
+            method.response_codec(self.codec),
+            request_complete,
+        );
+        writer.start(&response.metadata.headers).await?;
+        let error = match response.message {
+            Ok(message) => {
+                writer.send(&message).await?;
+                None
+            }
+            Err(error) => Some(error),
+        };
+        writer
+            .finish(&EndStream {
+                error,
+                metadata: response.metadata.trailers,
+            })
+            .await
+    }
+
+    fn responder<'io, M, T>(
+        &'io self,
+        transport: &'io mut T,
+        send: &'io mut [u8],
+        cache: &'io mut SizeCache,
+        codec: MessageCodec<'io, M>,
+        request_complete: bool,
+    ) -> ResponseWriter<'io, M, T> {
+        ResponseWriter {
+            transport,
+            limits: self.limits,
+            codec,
+            send,
+            cache,
+            request_complete,
+            head: HeadState::Unsent,
+            writer: EnvelopeWriter::new(Direction::Response),
+        }
+    }
+
     async fn read_one<'body, In: HasMessageView, Out, R: BodyRead>(
         &self,
         method: &Method<In, Out>,
@@ -175,6 +271,55 @@ impl<'a> Request<'a> {
         method
             .request_codec(self.codec)
             .decode(payload, self.limits)
+    }
+}
+
+/// Lends one request message at a time to a client-streaming handler.
+pub struct RequestStream<'a, M, R> {
+    transport: &'a mut R,
+    limits: &'a Limits,
+    codec: MessageCodec<'a, M>,
+    receive: &'a mut [u8],
+    framing: EnvelopeReader,
+    state: State,
+}
+
+impl<M, R> RequestStream<'_, M, R> {
+    /// Whether HTTP end-of-body was observed.
+    pub fn is_half_closed(&self) -> bool {
+        self.state == State::Finished
+    }
+}
+
+impl<M: HasMessageView, R: BodyRead> RequestStream<'_, M, R> {
+    /// Receive the next message, borrowing the reusable request storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a frame, codec, or I/O failure. Dropping a pending read
+    /// interrupts the sequence.
+    pub async fn next(&mut self) -> Result<Option<Decoded<'_, M>>, CallError<R::Error>> {
+        match self.state {
+            State::Finished => return Ok(None),
+            State::Interrupted => return Err(EnvelopeError::Closed.into()),
+            State::Open => self.state = State::Interrupted,
+        }
+        match self
+            .framing
+            .next(self.transport, self.receive, self.limits)
+            .await?
+        {
+            Some(Frame::Message(bytes)) => {
+                let message = self.codec.decode(bytes, self.limits)?;
+                self.state = State::Open;
+                Ok(Some(message))
+            }
+            None => {
+                self.state = State::Finished;
+                Ok(None)
+            }
+            Some(Frame::End(_)) => Err(EnvelopeError::UnexpectedEnd.into()),
+        }
     }
 }
 
@@ -252,6 +397,7 @@ impl RequestError {
             status,
             media: (!body.is_empty()).then_some(JSON),
             metadata: &metadata,
+            request_complete: false,
         };
         limits
             .check_headers(head.headers())
@@ -265,6 +411,8 @@ impl RequestError {
 pub struct ResponseHead<'a> {
     /// HTTP status.
     pub status: u16,
+    /// The runtime observed a complete request body.
+    pub request_complete: bool,
     media: Option<&'static str>,
     metadata: &'a Metadata,
 }
@@ -288,7 +436,8 @@ impl ResponseHead<'_> {
 ///
 /// Implement read operations for the HTTP request and write operations
 /// for the response. Apply the deadline and connection cleanup from
-/// outside the call future.
+/// outside the call future. An early response may be started with
+/// unread request bytes.
 #[allow(async_fn_in_trait)]
 pub trait ServerTransport: BodyRead + BodyWrite<Error = <Self as BodyRead>::Error> {
     /// Start the HTTP response, sending the supplied status and headers.
@@ -311,6 +460,7 @@ pub struct ResponseWriter<'a, M, T> {
     codec: MessageCodec<'a, M>,
     send: &'a mut [u8],
     cache: &'a mut SizeCache,
+    request_complete: bool,
     head: HeadState,
     writer: EnvelopeWriter,
 }
@@ -333,6 +483,7 @@ impl<M: Message, T: ServerTransport> ResponseWriter<'_, M, T> {
             status: 200,
             media: Some(self.codec.codec.stream_content_type()),
             metadata,
+            request_complete: self.request_complete,
         };
         self.limits
             .check_headers(head.headers())

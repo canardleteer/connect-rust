@@ -7,10 +7,10 @@ mod server;
 pub use crate::codec::JsonError;
 pub use crate::{
     codec::{Codec, Decoded},
-    protocol::{CallOptions, Method, ProtocolError},
+    protocol::{CallOptions, Method, ProtocolError, Response},
 };
 pub use client::{
     CallError, Client, ClientBuffers, ClientTransport, RemoteError, Reply, ResponseReceiver,
     WireRequest,
 };
-pub use server::{Request, RequestError, Response, ResponseError, WireResponse};
+pub use server::{Request, RequestError, ResponseError, WireResponse};
