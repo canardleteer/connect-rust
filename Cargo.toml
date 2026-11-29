@@ -3,7 +3,7 @@ members = ["connectrpc", "connectrpc-codegen", "connectrpc-build", "connectrpc-h
 # benches/rpc-grpc-rust needs the grpc-rust codegen toolchain (protoc 35.1 +
 # a cmake-built C++ plugin); it is built on demand by the bench drivers, not CI.
 # The portable runtime has a newer MSRV and a separate feature graph.
-exclude = ["benches/rpc-grpc-rust", "connectrpc-portable"]
+exclude = ["benches/rpc-grpc-rust", "connectrpc-portable", "connectrpc-portable-http1"]
 resolver = "2"
 
 [workspace.package]

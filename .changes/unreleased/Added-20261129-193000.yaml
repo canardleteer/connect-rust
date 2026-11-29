@@ -1,0 +1,7 @@
+kind: Added
+body: |-
+    Add the opt-in `connectrpc-portable-http1` transport for generated
+    half-duplex bidirectional Connect calls over HTTP/1.1. Applications
+    supply async I/O, deadlines and scratch storage. Servers can reject an
+    open upload and send successful responses after request end-of-body.
+time: 2026-11-29T19:30:00.000000000+00:00

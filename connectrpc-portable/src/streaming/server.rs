@@ -550,6 +550,13 @@ pub trait ServerTransport: BodyRead + BodyWrite<Error = <Self as BodyRead>::Erro
 /// Sends a streaming HTTP response independently of the request body.
 #[allow(async_fn_in_trait)]
 pub trait ResponseTransport: BodyWrite {
+    /// Check whether the transport permits a message or a successful terminal.
+    /// Half-duplex adapters can require request EOF while permitting an early
+    /// terminal error. Full-duplex transports permit messages immediately.
+    fn check_response_ready(&self) -> Result<(), TransportError<Self::Error>> {
+        Ok(())
+    }
+
     /// Start the HTTP response with the supplied status and headers.
     async fn start_response(
         &mut self,
@@ -619,6 +626,9 @@ impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
     ///
     /// Returns an error for a codec, wire limit, or I/O failure.
     pub async fn send(&mut self, message: &M) -> Result<(), CallError<T::Error>> {
+        self.transport
+            .check_response_ready()
+            .map_err(BodyError::Transport)?;
         let written = self.codec.encode(
             message,
             self.send,
@@ -641,6 +651,11 @@ impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
     }
 
     async fn finish(mut self, end: &EndStream) -> Result<(), CallError<T::Error>> {
+        if end.error.is_none() {
+            self.transport
+                .check_response_ready()
+                .map_err(BodyError::Transport)?;
+        }
         self.ensure_started().await?;
         Ok(self
             .writer

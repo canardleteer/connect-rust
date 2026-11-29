@@ -1,8 +1,8 @@
-//! Split, typed bidirectional Connect calls over full-duplex HTTP bodies.
+//! Split, typed bidirectional Connect calls over independently polled HTTP bodies.
 //!
-//! Both halves are independently pollable. The adapter owns HTTP/2, flow
-//! control, and deadlines. A pending operation dropped by its caller resets
-//! the stream through the adapter.
+//! The adapter supplies HTTP framing, flow control and deadlines. On HTTP/1.1
+//! a successful reply follows request half-close. HTTP/2 can interleave
+//! requests and replies. Dropping a pending operation cancels the exchange.
 
 use alloc::string::ToString;
 use core::mem;
@@ -22,7 +22,7 @@ use crate::{
 #[path = "bidirectional_tests.rs"]
 mod tests;
 
-/// Reset a single HTTP stream and wake its other half.
+/// Cancel one HTTP exchange and wake its other half.
 pub trait ResetStream {
     /// Schedule a reset and discard unread or unsent data for this stream.
     /// Implementations must tolerate repeated calls from the two halves and

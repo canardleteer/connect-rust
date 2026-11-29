@@ -1,0 +1,222 @@
+use alloc::{string::ToString, vec::Vec};
+use core::cell::Cell;
+
+use connectrpc_portable::{
+    Header, Limits,
+    streaming::{
+        ConnectionDisposition, Request, RequestError, ResponseTransport, WireResponseHead,
+    },
+    transport::{BodyRead, BodyWrite, TransportError},
+};
+use edge_http::{BodyType, RequestHeaders, io::SendBody};
+use embedded_io_async::{ErrorType, Read, Write};
+
+use crate::{Error, FIELDS, Input, MAX_CHUNK, fields, framing, wire};
+
+/// Read one HTTP/1.1 request head. Supply fixed header/read-ahead storage and
+/// run this future under a header deadline. Dispatch the validated request
+/// through the generated server, or use the returned rejection's `respond`.
+pub async fn accept<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
+    mut read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &'limits Limits,
+) -> Result<(Result<Request<'limits>, RequestError>, Server<'io, R, W>), Error<R::Error>> {
+    let mut http = RequestHeaders::<FIELDS>::new();
+    let (buf, n) = http.receive(scratch, &mut read, false).await?;
+    if !http.http11 {
+        return Err(Error::InvalidHeaders);
+    }
+    let fields: Vec<_> = http
+        .headers
+        .iter_raw()
+        .map(|(k, v)| Header::new(k, v))
+        .collect();
+    let kind = framing(&fields, BodyType::ContentLen(0))?;
+    let request = Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    Ok((
+        request,
+        Server {
+            input: Input::new(kind, buf, n, read)?,
+            output: SendBody::new(
+                BodyType::Chunked,
+                Buffered {
+                    io: write,
+                    buf: [0; 512],
+                    used: 0,
+                },
+            ),
+            eof: Cell::new(false),
+            started: false,
+        },
+    ))
+}
+
+// Coalesce a short early rejection with its response head. A peer may stop
+// writing as soon as it sees headers, while the request is still in flight.
+struct Buffered<W> {
+    io: W,
+    buf: [u8; 512],
+    used: usize,
+}
+
+impl<W: ErrorType> ErrorType for Buffered<W> {
+    type Error = W::Error;
+}
+
+impl<W: Write> Write for Buffered<W> {
+    async fn write(&mut self, input: &[u8]) -> Result<usize, W::Error> {
+        if self.used == self.buf.len() {
+            self.flush().await?;
+        }
+        if self.used == 0 && input.len() >= self.buf.len() {
+            return self.io.write(input).await;
+        }
+        let n = input.len().min(self.buf.len() - self.used);
+        self.buf[self.used..self.used + n].copy_from_slice(&input[..n]);
+        self.used += n;
+        Ok(n)
+    }
+
+    async fn flush(&mut self) -> Result<(), W::Error> {
+        self.io.write_all(&self.buf[..self.used]).await?;
+        self.used = 0;
+        self.io.flush().await
+    }
+}
+
+/// One accepted HTTP exchange. Dispatch its bodies under the caller's
+/// absolute call deadline. Dropping the exchange retires both supplied halves.
+pub struct Server<'io, R, W> {
+    input: Input<'io, R>,
+    output: SendBody<Buffered<W>>,
+    eof: Cell<bool>,
+    started: bool,
+}
+
+impl<'io, R: Read, W: Write<Error = R::Error>> Server<'io, R, W> {
+    /// Borrow the two bodies for the generated server's dispatch method.
+    pub fn bodies(&mut self) -> (RequestBody<'_, 'io, R>, ResponseBody<'_, W>) {
+        (
+            RequestBody {
+                input: &mut self.input,
+                eof: &self.eof,
+            },
+            ResponseBody {
+                output: &mut self.output,
+                eof: &self.eof,
+                started: &mut self.started,
+            },
+        )
+    }
+
+    /// Whether the handler observed request end-of-body.
+    pub fn request_complete(&self) -> bool {
+        self.eof.get()
+    }
+
+    /// Half-close the socket and discard up to the supplied number of unread
+    /// network bytes. Run under a short cleanup deadline; dropping this future
+    /// also retires the connection. A new call uses a fresh socket.
+    pub async fn retire(
+        self,
+        shutdown_write: impl AsyncFnOnce(&mut W) -> Result<(), W::Error>,
+        discard_limit: usize,
+    ) -> Result<ConnectionDisposition, W::Error> {
+        let mut write = self.output.release().io;
+        shutdown_write(&mut write).await?;
+        if !self.eof.get() {
+            let mut read = self.input.body.release().io;
+            let mut remaining = discard_limit;
+            let mut discard = [0; 128];
+            while remaining > 0 {
+                let cap = remaining.min(discard.len());
+                let n = read.read(&mut discard[..cap]).await?;
+                if n == 0 {
+                    break;
+                }
+                remaining -= n;
+            }
+        }
+        Ok(ConnectionDisposition::Retired)
+    }
+}
+
+/// Incremental request body for a generated bidirectional handler.
+pub struct RequestBody<'a, 'io, R> {
+    input: &'a mut Input<'io, R>,
+    eof: &'a Cell<bool>,
+}
+
+impl<R: Read> BodyRead for RequestBody<'_, '_, R> {
+    type Error = Error<R::Error>;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Self::Error>> {
+        let n = self.input.read(output).await.map_err(wire)?;
+        if n == 0 && !output.is_empty() {
+            self.eof.set(true);
+        }
+        Ok(n)
+    }
+}
+
+/// Chunked responder. An application message requires request EOF. An early
+/// terminal status can be sent while an upload is still in progress.
+pub struct ResponseBody<'a, W> {
+    output: &'a mut SendBody<Buffered<W>>,
+    eof: &'a Cell<bool>,
+    started: &'a mut bool,
+}
+
+impl<W: Write> ResponseTransport for ResponseBody<'_, W> {
+    fn check_response_ready(&self) -> Result<(), TransportError<Self::Error>> {
+        if self.eof.get() {
+            Ok(())
+        } else {
+            Err(wire(Error::InvalidState))
+        }
+    }
+
+    async fn start_response(
+        &mut self,
+        head: WireResponseHead<'_>,
+    ) -> Result<(), TransportError<Self::Error>> {
+        if core::mem::replace(self.started, true) {
+            return Err(wire(Error::InvalidState));
+        }
+        let writer = self.output.as_raw_writer();
+        async {
+            writer.write_all(b"HTTP/1.1 ").await?;
+            writer.write_all(head.status.to_string().as_bytes()).await?;
+            writer.write_all(b" \r\n").await?;
+            fields(writer, head.headers()).await
+        }
+        .await
+        .map_err(|e| wire(Error::Io(e)))
+    }
+}
+
+impl<W: Write> BodyWrite for ResponseBody<'_, W> {
+    type Error = Error<W::Error>;
+
+    async fn write(&mut self, input: &[u8]) -> Result<usize, TransportError<Self::Error>> {
+        if !*self.started {
+            return Err(wire(Error::InvalidState));
+        }
+        self.output
+            .write(&input[..input.len().min(MAX_CHUNK)])
+            .await
+            .map_err(wire)
+    }
+
+    async fn flush(&mut self) -> Result<(), TransportError<Self::Error>> {
+        self.output.flush().await.map_err(wire)
+    }
+
+    async fn finish(&mut self) -> Result<(), TransportError<Self::Error>> {
+        if !*self.started {
+            return Err(wire(Error::InvalidState));
+        }
+        self.output.finish().await.map_err(wire)
+    }
+}

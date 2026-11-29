@@ -1,0 +1,23 @@
+[package]
+name = "connectrpc-portable-http1"
+version = "0.9.0"
+description = "HTTP/1.1 half-duplex Connect transport for embedded async I/O"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/connectrpc/connect-rust"
+categories = ["network-programming", "no-std"]
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+connectrpc-portable = { version = "0.9.0", path = "../connectrpc-portable", default-features = false, features = ["bidirectional"] }
+edge-http = { version = "0.8", default-features = false, features = ["io"] }
+embassy-futures = "0.1.2"
+embedded-io-async = "0.7"
+
+[dev-dependencies]
+buffa = { version = "0.9.2", default-features = false }
+buffa-types = { version = "0.9.2", default-features = false }
+futures = "0.3"

@@ -265,5 +265,68 @@ can keep unrelated streams and a healthy connection in use.
 | Terminal envelope is missing, invalid, or followed by extra body bytes | The client receives `MissingEnd`, `EndStream`, or `AfterEnd` and resets that stream. |
 | Complete terminal response with a peer error | `next` returns the remote status and retains the leading and terminal metadata. The adapter may reuse the connection after stream cleanup. |
 
-Portable qualification covers server and client streaming over HTTP/1.1
-and bidirectional streaming over cleartext HTTP/2.
+### HTTP/1.1 half-duplex
+
+Add `connectrpc-portable-http1` alongside the portable runtime and select the
+generated bidirectional feature. The adapter uses cleartext HTTP/1.1, identity
+encoding and one connection per call. Binary protobuf and ProtoJSON share the
+same transport. The hosted workspace and the adapter declare their own MSRVs.
+
+Pass connected `embedded_io_async::Read` and `Write` halves, the Host authority,
+a mutable header scratch slice and a `connectrpc_portable_http1::Timer` to the
+client. The timer computes one absolute deadline when the call opens and
+applies it to the request head, body writes and response reads. For a service
+named `Echo` with a bidirectional method named `Talk`, the call looks like this.
+
+```rust,ignore
+let transport = connectrpc_portable_http1::Client::new(
+    authority, reader, writer, &mut header_scratch, timer,
+);
+let client = EchoBidirectionalClient(connectrpc_portable::streaming::Client::new(
+    transport, limits,
+));
+let (mut tx, mut rx) = client.talk(options).await?;
+tx.send(&message, &mut send_scratch, &mut size_cache).await?;
+tx.half_close().await?;
+while let Some(reply) = rx.next(&mut receive_scratch).await? {
+    consume(reply);
+}
+```
+
+Each send flushes one envelope. Half-close writes the HTTP zero chunk and
+keeps the TCP writer alive while the client reads replies and the Connect
+terminal. To observe an early rejection during a blocked upload, poll the
+receiver concurrently. Read the remote status from the receiver. Dropping an
+unfinished call retires the connection.
+
+On the server, run `connectrpc_portable_http1::accept(reader, writer, scratch,
+&limits)` under a header deadline. It returns the prepared request or a
+Connect rejection, plus the exchange. Obtain `(mut input, mut output)` from
+`exchange.bodies()`. Pass `(&mut input, &mut output)` and `ServerBuffers` to
+the generated server's `dispatch`, or call `rejection.respond(&mut output,
+&limits)`. Bound dispatch by the earlier of the request timeout and your local
+deadline. Consume requests incrementally until `next()` returns `None` before
+sending a response message or a successful terminal. A handler may return an
+error terminal during an open upload.
+
+The parser accepts up to 64 HTTP fields before the configured Connect header
+limits apply. Reserve space in server header scratch beyond the parsed head
+for chunk decoding. Client read-ahead is 256 bytes and server response staging
+is 512 bytes. Neither endpoint queues messages. After dispatch, call
+`exchange.retire(shutdown_write, discard_limit)` under a short cleanup
+deadline. It half-closes the socket, drains at most the supplied number of
+additional network bytes and returns `ConnectionDisposition::Retired`. Open a
+fresh connection for the next call.
+
+Run the adapter checks from the fork root.
+
+```sh
+cargo test --locked --manifest-path connectrpc-portable-http1/Cargo.toml
+cargo check --locked --manifest-path connectrpc-portable-http1/Cargo.toml --target thumbv8m.main-none-eabihf
+```
+
+The pinned v1.0.5 cleartext HTTP/1.1 half-duplex profile passed 25 client and
+24 server cases. The companion runbook covers reproduction, TCP interoperability
+with the hosted service in both roles, Cortex-M33 execution and RISC-V linking.
+The cleartext HTTP/2 profile also exercises a reply arriving before request
+half-close.

@@ -101,9 +101,12 @@ jobs:
       - run: cargo test --locked --no-default-features --features streaming
       - run: cargo test --locked --no-default-features --features bidirectional
       - run: cargo test --locked --all-features
+      - name: Test the HTTP/1.1 adapter
+        run: cargo test --manifest-path ../connectrpc-portable-http1/Cargo.toml --locked
       - name: Check portable feature combinations on bare metal
         run: |
           for target in thumbv8m.main-none-eabihf riscv32imac-unknown-none-elf; do
+            cargo check --manifest-path ../connectrpc-portable-http1/Cargo.toml --locked --target "$target"
             cargo check --locked --target "$target" --no-default-features
             cargo check --locked --target "$target" --features unary
             cargo check --locked --target "$target" --features unary,json
