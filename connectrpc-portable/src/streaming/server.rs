@@ -342,7 +342,12 @@ impl<'a> Request<'a> {
                 Response::error(status)
             }
         };
-        writer.start(&response.metadata.headers).await?;
+        if response.message.is_ok()
+            || !writer.transport.uses_http_trailers()
+            || response.metadata.headers.iter().next().is_some()
+        {
+            writer.start(&response.metadata.headers).await?;
+        }
         let error = match response.message {
             Ok(message) => {
                 writer.send(&message).await?;

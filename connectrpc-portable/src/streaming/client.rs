@@ -10,7 +10,7 @@ use crate::{
     Code, Header, Limits, Metadata, ReplyMetadata, Status, Timeout,
     metadata::{reserved, validate_custom},
     protocol::{JSON, check_encoding, check_path, has_media, header},
-    transport::{BodyRead, BodyWrite, read_body},
+    transport::{BodyError, BodyRead, BodyWrite, read_body},
 };
 
 /// A streaming POST with exactly one encoded request message.
@@ -379,6 +379,19 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
             return Err(EnvelopeError::Closed.into());
         }
         self.state = State::Interrupted;
+        if self.head.http_trailers {
+            if self
+                .body
+                .read(&mut [0])
+                .await
+                .map_err(BodyError::Transport)?
+                != 0
+            {
+                return Err(CallError::ResponseCount);
+            }
+            let end = self.body.read_response_trailers(self.limits).await?;
+            return self.record_end(end);
+        }
         let end = match self
             .reader
             .terminal(&mut self.body, scratch, self.limits)

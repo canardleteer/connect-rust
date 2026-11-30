@@ -1,10 +1,14 @@
+use core::{future::poll_fn, task::Poll};
+
 use connectrpc_portable::{
     Limits,
     streaming::{
-        CallError, ClientTransport, EndStream, ProtocolError, ResponseHead, ResponseTransport,
-        ServerTransport, WireRequest, WireResponseHead, bidirectional::ResponseBody,
+        CallError, ClientStreamTransport, ClientTransport, ConnectionDisposition, EndStream,
+        ProtocolError, RequestBody, RequestCompletion, ResponseHead, ResponseTransport,
+        ServerTransport, UploadRequest, UploadResponse, WireRequest, WireResponseHead,
+        bidirectional::ResponseBody,
     },
-    transport::{BodyRead, BodyWrite, TransportError},
+    transport::{BodyError, BodyRead, BodyWrite, TransportError},
 };
 use h2_net::conn::Server;
 
@@ -12,6 +16,7 @@ use super::{CONNECT_PROTO, GrpcDial, GrpcExchange, GrpcRx, GrpcTx};
 use crate::{
     Error, Rx,
     streaming::{exchange_head, stream_write_failed},
+    watch,
 };
 
 impl ClientTransport for GrpcDial {
@@ -38,6 +43,71 @@ impl ClientTransport for GrpcDial {
         )
         .await?;
         Ok(receive)
+    }
+}
+
+impl ClientStreamTransport for GrpcDial {
+    type Error = Error;
+    type Body<'a> = GrpcRx;
+
+    async fn upload<'a>(
+        &'a mut self,
+        request: UploadRequest<'_>,
+        source: &mut impl RequestBody<Error>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Error>> {
+        if !request
+            .headers()
+            .any(|field| field.name == "content-type" && field.value == CONNECT_PROTO)
+        {
+            return Err(ProtocolError::UnexpectedCodec.into());
+        }
+        let (mut send, mut receive) =
+            self.open_call(request.path(), request.timeout(), request.headers())?;
+        exchange_head(
+            source.send(&mut send),
+            async {
+                let (status, fields) = receive.read_grpc_head(head.limits()).await?;
+                head.accept_with_http_trailers(status, fields)?;
+                if status == 200 {
+                    receive
+                        .wait_for_reply()
+                        .await
+                        .map_err(BodyError::Transport)?;
+                }
+                Ok(())
+            },
+            stream_write_failed,
+        )
+        .await?;
+        Ok(receive)
+    }
+}
+
+impl GrpcRx {
+    async fn wait_for_reply(&mut self) -> Result<(), TransportError<Error>> {
+        // Leading metadata may arrive while the peer still expects requests.
+        // DATA or end of stream indicates that the single reply has begun.
+        poll_fn(|cx| {
+            let mut state = self.receive.endpoint.state.borrow_mut();
+            let slot = state.slot(self.receive.id)?;
+            slot.error()?;
+            if slot.inbound_end || slot.queued.len != 0 {
+                return Poll::Ready(Ok(()));
+            }
+            watch(&mut slot.reader, cx);
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl UploadResponse for GrpcRx {
+    async fn complete(
+        self,
+        request: RequestCompletion,
+    ) -> Result<ConnectionDisposition, TransportError<Error>> {
+        self.receive.complete(request).await
     }
 }
 
