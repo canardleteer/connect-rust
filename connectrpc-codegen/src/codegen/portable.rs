@@ -5,7 +5,8 @@ use quote::quote;
 
 use super::{
     BatchState, FileDescriptorProto, MethodDescriptorProto, ServiceIdents, TypeResolver,
-    check_module_collisions, make_field_ident, method_spec_const_ident,
+    check_module_collisions, idempotency_level_variant, make_field_ident, method_spec_const_ident,
+    stream_type_variant,
 };
 
 pub(super) fn is_unary(method: &MethodDescriptorProto) -> bool {
@@ -31,18 +32,12 @@ fn method_descriptor(
     let name = method.name.as_deref().unwrap_or("");
     let path = format!("/{full_service_name}/{name}");
     let full_name = format!("{full_service_name}.{name}");
-    let stream_type = match (
-        method.client_streaming.unwrap_or(false),
-        method.server_streaming.unwrap_or(false),
-    ) {
-        (false, false) => quote! { Unary },
-        (true, false) => quote! { ClientStream },
-        (false, true) => quote! { ServerStream },
-        (true, true) => quote! { BidiStream },
-    };
+    let stream_type = stream_type_variant(method);
+    let idempotency_level = idempotency_level_variant(method);
     let constructor = quote! {
         #runtime::Method::new(#path)
             .with_descriptor(#full_name, ::connectrpc_portable::StreamType::#stream_type)
+            .with_idempotency_level(::connectrpc_portable::IdempotencyLevel::#idempotency_level)
     };
     if let Some(feature) = json_feature {
         quote! {

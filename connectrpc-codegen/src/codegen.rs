@@ -2244,6 +2244,26 @@ fn method_spec_const_ident(service: &ServiceDescriptorProto, method_name: &str) 
     )
 }
 
+fn stream_type_variant(method: &MethodDescriptorProto) -> TokenStream {
+    match (
+        method.client_streaming.unwrap_or(false),
+        method.server_streaming.unwrap_or(false),
+    ) {
+        (false, false) => quote! { Unary },
+        (true, false) => quote! { ClientStream },
+        (false, true) => quote! { ServerStream },
+        (true, true) => quote! { BidiStream },
+    }
+}
+
+fn idempotency_level_variant(method: &MethodDescriptorProto) -> TokenStream {
+    match method.options.idempotency_level {
+        Some(IdempotencyLevel::NO_SIDE_EFFECTS) => quote! { NoSideEffects },
+        Some(IdempotencyLevel::IDEMPOTENT) => quote! { Idempotent },
+        _ => quote! { Unknown },
+    }
+}
+
 /// Emit one `pub const … : ::connectrpc::Spec` per method.
 ///
 /// Each constant captures the method's procedure path, stream type, and
@@ -2262,23 +2282,8 @@ fn generate_spec_consts(
             let method_name = m.name.as_deref().unwrap_or("");
             let spec_const = method_spec_const_ident(service, method_name);
             let procedure = format!("/{full_service_name}/{method_name}");
-            let cs = m.client_streaming.unwrap_or(false);
-            let ss = m.server_streaming.unwrap_or(false);
-            let stream_type = match (cs, ss) {
-                (true, true) => quote! { ::connectrpc::StreamType::BidiStream },
-                (true, false) => quote! { ::connectrpc::StreamType::ClientStream },
-                (false, true) => quote! { ::connectrpc::StreamType::ServerStream },
-                (false, false) => quote! { ::connectrpc::StreamType::Unary },
-            };
-            let idempotency_level = match m.options.idempotency_level {
-                Some(IdempotencyLevel::NO_SIDE_EFFECTS) => {
-                    quote! { ::connectrpc::IdempotencyLevel::NoSideEffects }
-                }
-                Some(IdempotencyLevel::IDEMPOTENT) => {
-                    quote! { ::connectrpc::IdempotencyLevel::Idempotent }
-                }
-                _ => quote! { ::connectrpc::IdempotencyLevel::Unknown },
-            };
+            let stream_type = stream_type_variant(m);
+            let idempotency_level = idempotency_level_variant(m);
             let doc = doc_attrs(&format!(
                 "Static [`Spec`](::connectrpc::Spec) for the `{method_name}` RPC, as seen \
                  by the server; the generated client passes it with \
@@ -2288,8 +2293,8 @@ fn generate_spec_consts(
             quote! {
                 #doc
                 pub const #spec_const: ::connectrpc::Spec =
-                    ::connectrpc::Spec::server(#procedure, #stream_type)
-                        .with_idempotency_level(#idempotency_level);
+                    ::connectrpc::Spec::server(#procedure, ::connectrpc::StreamType::#stream_type)
+                        .with_idempotency_level(::connectrpc::IdempotencyLevel::#idempotency_level);
             }
         })
         .collect()
@@ -3028,6 +3033,27 @@ mod tests {
         assert!(compact.contains("request.handle_bidirectional"));
         assert!(code.contains(".with_json()"));
         assert!(!code.contains("::std::"));
+    }
+
+    #[test]
+    fn portable_uses_unknown_for_unrecognized_idempotency() {
+        use buffa::Message as _;
+        use buffa_codegen::generated::descriptor::MethodOptions;
+
+        let mut file = minimal_file_with_methods("fixture", &["Ping"]);
+        // Field 34 (idempotency_level) contains an unrecognized enum value.
+        let options = MethodOptions::decode_from_slice(&[0x90, 0x02, 99]).unwrap();
+        assert_eq!(options.idempotency_level, None);
+        file.service[0].method[0].options = options.into();
+        let output = generate(&CodeGeneratorRequest {
+            proto_file: vec![file],
+            file_to_generate: vec!["ping.proto".into()],
+            parameter: Some("buffa_module=crate::proto,profile=portable".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let code = output.file[0].content.as_deref().unwrap();
+        assert!(code.contains("::connectrpc_portable::IdempotencyLevel::Unknown"));
     }
 
     #[test]

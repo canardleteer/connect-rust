@@ -57,11 +57,24 @@ pub enum StreamType {
     BidiStream,
 }
 
+/// The idempotency contract declared by a protobuf method.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum IdempotencyLevel {
+    /// The method declares no recognized idempotency guarantee.
+    #[default]
+    Unknown,
+    /// The method is read-only.
+    NoSideEffects,
+    /// Repeating the same request has the same intended effect.
+    Idempotent,
+}
+
 /// A typed procedure path with optional protobuf method metadata.
 pub struct Method<Request, Response> {
     path: &'static str,
     full_name: Option<&'static str>,
     stream_type: Option<StreamType>,
+    idempotency_level: IdempotencyLevel,
     messages: PhantomData<fn(Request) -> Response>,
     #[cfg(feature = "json")]
     pub(crate) json_request: Option<JsonCodec<Request>>,
@@ -76,6 +89,7 @@ impl<Request, Response> Method<Request, Response> {
             path,
             full_name: None,
             stream_type: None,
+            idempotency_level: IdempotencyLevel::Unknown,
             messages: PhantomData,
             #[cfg(feature = "json")]
             json_request: None,
@@ -108,6 +122,17 @@ impl<Request, Response> Method<Request, Response> {
     /// The protobuf RPC shape, when available.
     pub const fn stream_type(&self) -> Option<StreamType> {
         self.stream_type
+    }
+
+    /// Attach the protobuf idempotency declaration to the descriptor.
+    pub const fn with_idempotency_level(mut self, level: IdempotencyLevel) -> Self {
+        self.idempotency_level = level;
+        self
+    }
+
+    /// The declared idempotency level. Portable calls use HTTP POST.
+    pub const fn idempotency_level(&self) -> IdempotencyLevel {
+        self.idempotency_level
     }
 }
 
@@ -220,10 +245,14 @@ mod tests {
         assert_eq!(path_only.path(), ROUTE);
         assert_eq!(path_only.full_name(), None);
         assert_eq!(path_only.stream_type(), None);
+        assert_eq!(path_only.idempotency_level(), IdempotencyLevel::Unknown);
 
-        let described = path_only.with_descriptor("example.v1.Echo.Ping", StreamType::ServerStream);
+        let described = path_only
+            .with_descriptor("example.v1.Echo.Ping", StreamType::ServerStream)
+            .with_idempotency_level(IdempotencyLevel::Idempotent);
         assert_eq!(described.path(), ROUTE);
         assert_eq!(described.full_name(), Some("example.v1.Echo.Ping"));
         assert_eq!(described.stream_type(), Some(StreamType::ServerStream));
+        assert_eq!(described.idempotency_level(), IdempotencyLevel::Idempotent);
     }
 }

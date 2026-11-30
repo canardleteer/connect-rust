@@ -48,6 +48,13 @@ is active, and pass its name to `Config::portable_json_feature("json")`
 or `portable_json_feature=json` in the plugin options. Each generated
 method descriptor then includes the message codec for that build.
 
+Generated `_SPEC` constants expose `path()` for the case-sensitive HTTP route,
+`full_name()` for the protobuf name (for example, `example.v1.Echo.Ping`),
+and `stream_type()` for the RPC shape. `idempotency_level()` reports the
+protobuf option, with `Unknown` as the default. A descriptor created with
+`Method::new(path)` starts with no protobuf name or shape. The runtime uses
+HTTP POST for all portable calls.
+
 ## Drive an exchange
 
 The generated client wraps `unary::Client::new(adapter, limits)`.
