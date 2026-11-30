@@ -1,9 +1,10 @@
-//! HTTP/1.1 half-duplex Connect calls on caller-supplied read and write halves.
+//! HTTP/1.1 Connect calls on caller-supplied read and write halves.
 //!
 //! Give each call its own connection and header scratch slice. The client applies
-//! the supplied clock to each I/O operation. A server drives accept and dispatch
-//! under its own deadlines, then half-closes and retires the connection.
+//! one absolute deadline to all I/O. A server drives accept and dispatch under
+//! its own deadlines, then half-closes and retires the connection.
 //! Message storage and limits belong to the generated Connect client and server.
+//! Enable the `unary` feature for fixed-length unary exchanges.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -12,6 +13,7 @@ extern crate alloc;
 mod client;
 mod server;
 
+use alloc::string::ToString;
 use core::future::Future;
 
 use connectrpc_portable::{Header, Timeout, transport::TransportError};
@@ -21,6 +23,8 @@ use embedded_io_async::{ErrorType, Read, Write};
 pub use client::{Client, Receive, Send};
 pub use edge_http::io::Error;
 pub use server::{RequestBody, ResponseBody, Server, accept};
+#[cfg(feature = "unary")]
+pub use server::{UnaryError, accept_unary};
 
 const FIELDS: usize = 64;
 const MAX_CHUNK: usize = 16 * 1024;
@@ -55,7 +59,10 @@ fn wire<E>(error: Error<E>) -> TransportError<Error<E>> {
 
 // Resolve framing before handing a validated type to edge-http. Ambiguous
 // lengths and unsupported transfer codings cannot delimit a single exchange.
-fn framing<E>(fields: &[Header<'_>], default: BodyType) -> Result<BodyType, Error<E>> {
+fn framing<'a, E>(
+    fields: impl IntoIterator<Item = Header<'a>>,
+    default: BodyType,
+) -> Result<BodyType, Error<E>> {
     let mut kind = None;
     for field in fields {
         let value = if field.name.eq_ignore_ascii_case("transfer-encoding") {
@@ -82,6 +89,7 @@ fn framing<E>(fields: &[Header<'_>], default: BodyType) -> Result<BodyType, Erro
 async fn fields<'a, W: Write>(
     writer: &mut W,
     headers: impl Iterator<Item = Header<'a>>,
+    length: Option<u64>,
 ) -> Result<(), W::Error> {
     for field in headers {
         writer.write_all(field.name.as_bytes()).await?;
@@ -89,9 +97,15 @@ async fn fields<'a, W: Write>(
         writer.write_all(field.value).await?;
         writer.write_all(b"\r\n").await?;
     }
-    writer
-        .write_all(b"transfer-encoding: chunked\r\nconnection: close\r\n\r\n")
-        .await
+    match length {
+        Some(length) => {
+            writer.write_all(b"content-length: ").await?;
+            writer.write_all(length.to_string().as_bytes()).await?;
+            writer.write_all(b"\r\n").await?;
+        }
+        None => writer.write_all(b"transfer-encoding: chunked\r\n").await?,
+    }
+    writer.write_all(b"connection: close\r\n\r\n").await
 }
 
 // edge-http also accepts a socket EOF between chunks. Require the HTTP zero

@@ -1,6 +1,8 @@
 use alloc::{string::ToString, vec::Vec};
 use core::cell::Cell;
 
+#[cfg(feature = "unary")]
+use connectrpc_portable::unary;
 use connectrpc_portable::{
     Header, Limits,
     streaming::{
@@ -17,25 +19,91 @@ use crate::{Error, FIELDS, Input, MAX_CHUNK, fields, framing, wire};
 /// run this future under a header deadline. Dispatch the validated request
 /// through the generated server, or use the returned rejection's `respond`.
 pub async fn accept<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
-    mut read: R,
+    read: R,
     write: W,
     scratch: &'io mut [u8],
     limits: &'limits Limits,
 ) -> Result<(Result<Request<'limits>, RequestError>, Server<'io, R, W>), Error<R::Error>> {
+    let (http, server) = receive_request(read, write, scratch).await?;
+    let fields: Vec<_> = request_fields(&http).collect();
+    let request = Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    Ok((request, server))
+}
+
+#[cfg(feature = "unary")]
+/// Failure reading or sending a unary HTTP exchange.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum UnaryError<E> {
+    /// HTTP framing or socket I/O failed.
+    #[error(transparent)]
+    Http(#[from] Error<E>),
+    /// Generated dispatch could not encode the reply.
+    #[error(transparent)]
+    Response(#[from] unary::ResponseError),
+}
+
+#[cfg(feature = "unary")]
+/// Accept one unary POST, lend its prepared request and body reader to
+/// dispatch, and send the encoded reply with a fixed content length.
+///
+/// The callback reads the request into caller-provided storage before
+/// invoking generated dispatch. It can answer a prepared rejection without
+/// reading the body. Apply header, call, and reply deadlines from the caller,
+/// then use [Server::retire] under a short cleanup deadline.
+///
+/// # Errors
+///
+/// Returns HTTP framing or I/O failures, or a local response encoding error.
+pub async fn accept_unary<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &Limits,
+    dispatch: impl AsyncFnOnce(
+        Result<unary::Request<'_>, unary::RequestError>,
+        &mut RequestBody<'_, 'io, R>,
+    ) -> Result<unary::WireResponse<'reply>, unary::ResponseError>,
+) -> Result<Server<'io, R, W>, UnaryError<R::Error>> {
+    let (http, mut server) = receive_request(read, write, scratch).await?;
+    let fields: Vec<_> = request_fields(&http).collect();
+    let request = unary::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    let (mut input, _) = server.bodies();
+    let reply = dispatch(request, &mut input).await?;
+    let writer = server.output.as_raw_writer();
+    async {
+        response_head(
+            writer,
+            reply.status,
+            reply.headers(),
+            Some(reply.body.len() as u64),
+        )
+        .await?;
+        writer.write_all(reply.body).await?;
+        writer.flush().await
+    }
+    .await
+    .map_err(Error::Io)?;
+    Ok(server)
+}
+
+fn request_fields<'a>(http: &'a RequestHeaders<'_, FIELDS>) -> impl Iterator<Item = Header<'a>> {
+    http.headers.iter_raw().map(|(k, v)| Header::new(k, v))
+}
+
+async fn receive_request<'io, R: Read, W: Write<Error = R::Error>>(
+    mut read: R,
+    write: W,
+    scratch: &'io mut [u8],
+) -> Result<(RequestHeaders<'io, FIELDS>, Server<'io, R, W>), Error<R::Error>> {
     let mut http = RequestHeaders::<FIELDS>::new();
     let (buf, n) = http.receive(scratch, &mut read, false).await?;
     if !http.http11 {
         return Err(Error::InvalidHeaders);
     }
-    let fields: Vec<_> = http
-        .headers
-        .iter_raw()
-        .map(|(k, v)| Header::new(k, v))
-        .collect();
-    let kind = framing(&fields, BodyType::ContentLen(0))?;
-    let request = Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    let kind = framing(request_fields(&http), BodyType::ContentLen(0))?;
     Ok((
-        request,
+        http,
         Server {
             input: Input::new(kind, buf, n, read)?,
             output: SendBody::new(
@@ -50,6 +118,18 @@ pub async fn accept<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
             started: false,
         },
     ))
+}
+
+async fn response_head<'a, W: Write>(
+    writer: &mut W,
+    status: u16,
+    headers: impl Iterator<Item = Header<'a>>,
+    length: Option<u64>,
+) -> Result<(), W::Error> {
+    writer.write_all(b"HTTP/1.1 ").await?;
+    writer.write_all(status.to_string().as_bytes()).await?;
+    writer.write_all(b" \r\n").await?;
+    fields(writer, headers, length).await
 }
 
 // Coalesce a short early rejection with its response head. A peer may stop
@@ -142,7 +222,7 @@ impl<'io, R: Read, W: Write<Error = R::Error>> Server<'io, R, W> {
     }
 }
 
-/// Incremental request body for a generated bidirectional handler.
+/// Incremental HTTP request body for generated handlers.
 pub struct RequestBody<'a, 'io, R> {
     input: &'a mut Input<'io, R>,
     eof: &'a Cell<bool>,
@@ -184,13 +264,12 @@ impl<W: Write> ResponseTransport for ResponseBody<'_, W> {
         if core::mem::replace(self.started, true) {
             return Err(wire(Error::InvalidState));
         }
-        let writer = self.output.as_raw_writer();
-        async {
-            writer.write_all(b"HTTP/1.1 ").await?;
-            writer.write_all(head.status.to_string().as_bytes()).await?;
-            writer.write_all(b" \r\n").await?;
-            fields(writer, head.headers()).await
-        }
+        response_head(
+            self.output.as_raw_writer(),
+            head.status,
+            head.headers(),
+            None,
+        )
         .await
         .map_err(|e| wire(Error::Io(e)))
     }

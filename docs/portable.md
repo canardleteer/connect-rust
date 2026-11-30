@@ -298,6 +298,26 @@ output limit. Receive credit is released when the application consumes DATA.
 A complete response can arrive before request half-close. Canceling a stream
 resets that stream and releases its storage so the other stream can progress.
 
+### HTTP/1.1 unary
+
+Enable the adapter's `unary` feature and use `connectrpc_portable_http1::Client`
+as the transport in the generated unary client. Supply connected read and
+write halves, an authority, header scratch, and a `Timer`. The adapter sends
+a fixed-length POST and applies the same absolute deadline to its request
+and response I/O. Both binary protobuf and ProtoJSON use the same transport.
+
+On the server, call `accept_unary` with the socket halves, header scratch,
+limits, and an async dispatch callback. The callback receives the prepared
+Connect request or rejection, and borrows the body reader. For a valid
+request, call `request.read(input, receive_scratch).await` before invoking
+generated `dispatch` with that body and your reply storage. A rejection
+can produce its reply with `error.reply(limits, send_scratch)`. Drive the
+callback and exchange under the server's deadlines. The adapter writes
+the returned reply with a fixed content length.
+
+Call `exchange.retire(shutdown_write, discard_limit)` under a short
+cleanup deadline. Use a fresh connection for the next call.
+
 ### HTTP/1.1 half-duplex
 
 Add `connectrpc-portable-http1` alongside the portable runtime and select the

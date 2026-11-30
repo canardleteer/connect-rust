@@ -6,10 +6,12 @@ use core::{
 };
 
 use connectrpc_portable::{
-    Header,
-    streaming::{CallError, ResponseHead, UploadRequest, bidirectional},
+    Header, Timeout,
+    streaming::{CallError, ProtocolError, ResponseHead, UploadRequest, bidirectional},
     transport::{BodyError, BodyRead, BodyWrite, TransportError},
 };
+#[cfg(feature = "unary")]
+use connectrpc_portable::{transport::write_body, unary};
 use edge_http::{BodyType, ResponseHeaders, io::SendBody};
 use embassy_futures::select::{Either, select};
 use embedded_io_async::{ErrorType, Read, Write};
@@ -91,30 +93,24 @@ impl<'a, R, W, T> Client<'a, R, W, T> {
     }
 }
 
-impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTransport
-    for Client<'_, R, W, T>
-{
-    type Error = Error<R::Error>;
-    type Send<'a>
-        = Send<'a, W, T>
-    where
-        Self: 'a;
-    type Receive<'a>
-        = Receive<'a, R, W, T>
-    where
-        Self: 'a;
-
-    async fn open<'a>(
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> Client<'_, R, W, T> {
+    async fn start<'a, 'head>(
         &'a self,
-        request: UploadRequest<'_>,
-    ) -> Result<(Self::Send<'a>, Self::Receive<'a>), CallError<Self::Error>> {
+        path: &str,
+        timeout: Option<Timeout>,
+        headers: impl Iterator<Item = Header<'head>>,
+        length: Option<u64>,
+    ) -> Result<(Send<'a, W, T>, Receive<'a, R, W, T>), BodyError<Error<R::Error>>>
+    where
+        'a: 'head,
+    {
         if self.authority.is_empty()
             || !self
                 .authority
                 .bytes()
                 .all(|b| b.is_ascii_graphic() && !b"/?#@".contains(&b))
         {
-            return Err(BodyError::Transport(wire(Error::InvalidHeaders)).into());
+            return Err(BodyError::Transport(wire(Error::InvalidHeaders)));
         }
         let Socket {
             read,
@@ -124,17 +120,16 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTranspo
             .socket
             .take()
             .ok_or(BodyError::Transport(wire(Error::InvalidState)))?;
-        let end = self.timer.deadline(request.timeout());
+        let end = self.timer.deadline(timeout);
         self.timer
             .until(end, async {
                 write.write_all(b"POST ").await?;
-                write.write_all(request.path().as_bytes()).await?;
+                write.write_all(path.as_bytes()).await?;
                 write.write_all(b" HTTP/1.1\r\n").await?;
                 fields(
                     &mut write,
-                    request
-                        .headers()
-                        .chain([Header::new("host", self.authority.as_bytes())]),
+                    headers.chain([Header::new("host", self.authority.as_bytes())]),
+                    length,
                 )
                 .await?;
                 write.flush().await
@@ -142,8 +137,8 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTranspo
             .await
             .map_err(|_| BodyError::Transport(TransportError::Deadline))?
             .map_err(|e| BodyError::Transport(wire(Error::Io(e))))?;
-        self.writer
-            .set(Some(SendBody::new(BodyType::Chunked, write)));
+        let kind = length.map_or(BodyType::Chunked, BodyType::ContentLen);
+        self.writer.set(Some(SendBody::new(kind, write)));
         Ok((
             Send {
                 clock: Deadline(&self.timer, end),
@@ -163,7 +158,55 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTranspo
     }
 }
 
-/// Chunked HTTP request body used by the typed Connect sender.
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTransport
+    for Client<'_, R, W, T>
+{
+    type Error = Error<R::Error>;
+    type Send<'a>
+        = Send<'a, W, T>
+    where
+        Self: 'a;
+    type Receive<'a>
+        = Receive<'a, R, W, T>
+    where
+        Self: 'a;
+
+    async fn open<'a>(
+        &'a self,
+        request: UploadRequest<'_>,
+    ) -> Result<(Self::Send<'a>, Self::Receive<'a>), CallError<Self::Error>> {
+        Ok(self
+            .start(request.path(), request.timeout(), request.headers(), None)
+            .await?)
+    }
+}
+
+#[cfg(feature = "unary")]
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> unary::ClientTransport for Client<'_, R, W, T> {
+    type Error = Error<R::Error>;
+
+    async fn exchange(
+        &mut self,
+        request: unary::WireRequest<'_>,
+        response: &mut unary::ResponseReceiver<'_, '_>,
+    ) -> Result<(), unary::CallError<Self::Error>> {
+        let (mut send, mut receive) = self
+            .start(
+                request.path,
+                request.timeout,
+                request.headers(),
+                Some(request.body.len() as u64),
+            )
+            .await?;
+        write_body(&mut send, request.body).await?;
+        receive
+            .read_head::<unary::CallError<_>>(|status, fields| response.set_head(status, fields))
+            .await?;
+        response.read(&mut receive).await
+    }
+}
+
+/// HTTP request body used by the typed Connect sender.
 pub struct Send<'a, W, T: Timer> {
     clock: Deadline<'a, T>,
     tx: &'a Stop,
@@ -293,11 +336,14 @@ impl<R: Read, W, T: Timer> BodyRead for Receive<'_, R, W, T> {
     }
 }
 
-impl<R: Read, W, T: Timer> bidirectional::ResponseBody for Receive<'_, R, W, T> {
-    async fn receive_head(
+impl<R: Read, W, T: Timer> Receive<'_, R, W, T> {
+    async fn read_head<E>(
         &mut self,
-        head: &mut ResponseHead<'_>,
-    ) -> Result<(), CallError<Self::Error>> {
+        accept: impl FnOnce(u16, &[Header<'_>]) -> Result<(), ProtocolError>,
+    ) -> Result<(), E>
+    where
+        E: From<BodyError<Error<R::Error>>> + From<ProtocolError>,
+    {
         let (scratch, io) = self
             .head
             .take()
@@ -324,9 +370,9 @@ impl<R: Read, W, T: Timer> bidirectional::ResponseBody for Receive<'_, R, W, T> 
                 .iter_raw()
                 .map(|(k, v)| Header::new(k, v))
                 .collect();
-            let kind =
-                framing(&fields, BodyType::Raw).map_err(|e| BodyError::Transport(wire(e)))?;
-            head.accept(http.code, &fields)?;
+            let kind = framing(fields.iter().copied(), BodyType::Raw)
+                .map_err(|e| BodyError::Transport(wire(e)))?;
+            accept(http.code, &fields)?;
             if http.code != 200 {
                 self.tx.stop();
             }
@@ -335,5 +381,15 @@ impl<R: Read, W, T: Timer> bidirectional::ResponseBody for Receive<'_, R, W, T> 
         self.body =
             Some(Input::new(kind, scratch, 0, reader).map_err(|e| BodyError::Transport(wire(e)))?);
         Ok(())
+    }
+}
+
+impl<R: Read, W, T: Timer> bidirectional::ResponseBody for Receive<'_, R, W, T> {
+    async fn receive_head(
+        &mut self,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<(), CallError<Self::Error>> {
+        self.read_head(|status, fields| head.accept(status, fields))
+            .await
     }
 }

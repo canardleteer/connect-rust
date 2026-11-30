@@ -1,0 +1,5 @@
+kind: Added
+body: |-
+    Add opt-in unary clients and fixed-length reply dispatch to
+    `connectrpc-portable-http1`.
+time: 2026-11-29T16:40:00.000000000+00:00

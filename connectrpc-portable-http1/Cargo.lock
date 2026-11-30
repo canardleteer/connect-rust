@@ -74,6 +74,7 @@ dependencies = [
  "embassy-futures",
  "embedded-io-async",
  "futures",
+ "thiserror",
 ]
 
 [[package]]

@@ -81,6 +81,116 @@ fn chunk(body: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+#[cfg(feature = "unary")]
+#[test]
+fn unary_fixed_length_and_single_deadline() {
+    use connectrpc_portable::transport::BodyError;
+    use connectrpc_portable::unary::{CallError, Client as Unary, ClientBuffers, RequestError};
+
+    struct CountClock(Cell<usize>);
+
+    impl Timer for CountClock {
+        type Deadline = usize;
+
+        fn deadline(&self, _timeout: Option<Timeout>) -> usize {
+            self.0.set(self.0.get() + 1);
+            self.0.get()
+        }
+
+        async fn until<F: Future>(&self, deadline: usize, work: F) -> Result<F::Output, Elapsed> {
+            assert_eq!(deadline, 1);
+            Ok(work.await)
+        }
+    }
+
+    block_on(async {
+        let reply = b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Length: 3\r\nTrailer-X-Test: done\r\n\r\n\x0a\x01x";
+        let limits = Limits::default();
+        for bytes in [reply.as_slice(), &reply[..reply.len() - 1]] {
+            let writer = Writer::default();
+            let mut head = [0; 512];
+            let mut client = Unary::new(
+                Client::new(
+                    "host",
+                    Fragment(bytes),
+                    writer.clone(),
+                    &mut head,
+                    CountClock(Cell::new(0)),
+                ),
+                limits.clone(),
+            );
+            let mut decoded = [0; 3];
+            let result = client
+                .call(
+                    &METHOD,
+                    &StringValue {
+                        value: "x".into(),
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    ClientBuffers {
+                        send: &mut [0; 3],
+                        receive: &mut decoded,
+                        size_cache: &mut SizeCache::new(),
+                    },
+                )
+                .await;
+            if bytes.len() == reply.len() {
+                let result = result.unwrap();
+                assert_eq!(result.message.view().unwrap().value, "x");
+                assert_eq!(
+                    result.metadata.trailers.iter().next().unwrap().value,
+                    b"done"
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(CallError::Body(BodyError::Transport(
+                        TransportError::Truncated
+                    )))
+                ));
+            }
+            assert!(
+                writer
+                    .wire
+                    .borrow()
+                    .ends_with(b"content-length: 3\r\nconnection: close\r\n\r\n\x0a\x01x")
+            );
+        }
+
+        let request = b"GET /fixture.Duplex/Talk HTTP/1.1\r\nContent-Type: application/proto\r\nContent-Length: 3\r\n\r\nxyz";
+        let writer = Writer::default();
+        let mut scratch = [0; 512];
+        let output = &mut [0; 64][..];
+        let limits = &limits;
+        let exchange = accept_unary(
+            Fragment(request),
+            writer.clone(),
+            &mut scratch,
+            limits,
+            async move |prepared, _| {
+                let rejection = prepared.unwrap_err();
+                assert!(matches!(rejection, RequestError::Method));
+                rejection.reply(limits, output)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!exchange.request_complete());
+        assert!(writer.wire.borrow().starts_with(b"HTTP/1.1 405 \r\n"));
+        assert!(
+            writer
+                .wire
+                .borrow()
+                .ends_with(b"content-length: 0\r\nconnection: close\r\n\r\n")
+        );
+        assert_eq!(
+            exchange.retire(async |_| Ok(()), 1).await.unwrap(),
+            ConnectionDisposition::Retired,
+        );
+    });
+}
+
 #[test]
 fn writes_and_finishes_incrementally_then_reads_replies_and_duplicates() {
     block_on(async {
