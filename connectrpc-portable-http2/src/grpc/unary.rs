@@ -10,7 +10,9 @@ use connectrpc_portable::{
     unary::{self, PreparedReply, ResponseError, ResponseReceiver, WireRequest},
 };
 
-use super::{GrpcDial, GrpcError, GrpcExchange, invalid, request_fields, reserved};
+use super::{
+    GrpcDial, GrpcError, GrpcExchange, invalid, request_fields, reserved, streaming::HeadReady,
+};
 use crate::{
     Error,
     streaming::{exchange_head, stream_write_failed},
@@ -168,7 +170,7 @@ impl unary::ClientTransport for GrpcDial {
                 writer.message(&mut send, request.body, limits).await?;
                 Ok(writer.finish_request(&mut send).await?)
             },
-            receive.read_grpc_head(limits),
+            receive.read_exchange_head(limits, HeadReady::RequestOrResponse),
             stream_write_failed,
         )
         .await

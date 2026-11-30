@@ -1,12 +1,11 @@
 use core::{future::poll_fn, task::Poll};
 
 use connectrpc_portable::{
-    Limits,
+    Limits, Metadata,
     streaming::{
         CallError, ClientStreamTransport, ClientTransport, ConnectionDisposition, EndStream,
         ProtocolError, RequestBody, RequestCompletion, ResponseHead, ResponseTransport,
         ServerTransport, UploadRequest, UploadResponse, WireRequest, WireResponseHead,
-        bidirectional::ResponseBody,
     },
     transport::{BodyError, BodyRead, BodyWrite, TransportError},
 };
@@ -36,12 +35,13 @@ impl ClientTransport for GrpcDial {
         }
         let (mut send, mut receive) =
             self.open_call(request.path, request.timeout, request.headers())?;
-        exchange_head(
+        let (status, metadata) = exchange_head(
             async { Ok(request.send(&mut send).await?) },
-            receive.receive_head(head),
+            receive.read_exchange_head(head.limits(), HeadReady::RequestOrResponse),
             stream_write_failed,
         )
         .await?;
+        head.accept_with_http_trailers(status, metadata)?;
         Ok(receive)
     }
 }
@@ -64,41 +64,52 @@ impl ClientStreamTransport for GrpcDial {
         }
         let (mut send, mut receive) =
             self.open_call(request.path(), request.timeout(), request.headers())?;
-        exchange_head(
+        let (status, metadata) = exchange_head(
             source.send(&mut send),
-            async {
-                let (status, fields) = receive.read_grpc_head(head.limits()).await?;
-                head.accept_with_http_trailers(status, fields)?;
-                if status == 200 {
-                    receive
-                        .wait_for_reply()
-                        .await
-                        .map_err(BodyError::Transport)?;
-                }
-                Ok(())
-            },
+            receive.read_exchange_head(head.limits(), HeadReady::Response),
             stream_write_failed,
         )
         .await?;
+        head.accept_with_http_trailers(status, metadata)?;
         Ok(receive)
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HeadReady {
+    RequestOrResponse,
+    Response,
+}
+
 impl GrpcRx {
-    async fn wait_for_reply(&mut self) -> Result<(), TransportError<Error>> {
-        // Leading metadata may arrive while the peer still expects requests.
-        // DATA or end of stream indicates that the single reply has begun.
+    pub(super) async fn read_exchange_head(
+        &mut self,
+        limits: &Limits,
+        ready: HeadReady,
+    ) -> Result<(u16, Metadata), CallError<Error>> {
+        let head = self.read_grpc_head(limits).await?;
+        if head.0 != 200 {
+            return Ok(head);
+        }
+        // Leading metadata leaves the writer running. DATA or END_STREAM
+        // allows it to stop early. Single-request calls can also yield the
+        // head as soon as their writer finishes.
         poll_fn(|cx| {
             let mut state = self.receive.endpoint.state.borrow_mut();
             let slot = state.slot(self.receive.id)?;
             slot.error()?;
-            if slot.inbound_end || slot.queued.len != 0 {
+            if slot.inbound_end
+                || slot.queued.len != 0
+                || (matches!(ready, HeadReady::RequestOrResponse) && slot.outbound_end)
+            {
                 return Poll::Ready(Ok(()));
             }
             watch(&mut slot.reader, cx);
             Poll::Pending
         })
         .await
+        .map_err(BodyError::Transport)?;
+        Ok(head)
     }
 }
 
