@@ -32,6 +32,8 @@ pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use protocol::{IdempotencyLevel, StreamType};
 pub use scratch::{Scratch, ScratchError};
+#[cfg(any(feature = "unary", feature = "streaming"))]
+pub use status::DetailError;
 pub use status::{Code, ErrorDetail, Status};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use timeout::{InvalidTimeout, Timeout};

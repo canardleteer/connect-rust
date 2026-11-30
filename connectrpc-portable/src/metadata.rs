@@ -8,7 +8,7 @@ use base64::{
 
 use crate::Limits;
 
-const BINARY: GeneralPurpose = GeneralPurpose::new(
+pub(crate) const BINARY: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
     NO_PAD.with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );

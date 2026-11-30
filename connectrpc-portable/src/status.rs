@@ -3,6 +3,11 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "unary", feature = "streaming"))]
+mod detail;
+#[cfg(any(feature = "unary", feature = "streaming"))]
+pub use detail::DetailError;
+
 /// A Connect protocol error code.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
