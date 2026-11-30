@@ -111,6 +111,7 @@ struct ReceivedHead {
     status: u16,
     json_error: bool,
     headers: Metadata,
+    http_trailers: bool,
 }
 
 /// Validates the HTTP response head supplied by a client adapter.
@@ -157,6 +158,7 @@ impl<'a> ResponseHead<'a> {
             status,
             json_error: false,
             headers,
+            http_trailers: true,
         });
         Ok(())
     }
@@ -167,12 +169,14 @@ impl<'a> ResponseHead<'a> {
         body: R,
     ) -> Result<ServerStream<'a, M, R>, ProtocolError> {
         let head = self.received.ok_or(ProtocolError::ResponseState)?;
+        let reader =
+            EnvelopeReader::new(Direction::Response).with_message_flags_only(head.http_trailers);
         Ok(ServerStream {
             body,
             head,
             limits: self.limits,
             codec,
-            reader: EnvelopeReader::new(Direction::Response),
+            reader,
             trailers: None,
             state: State::Open,
         })
@@ -206,6 +210,7 @@ impl<'a> ResponseHead<'a> {
             status,
             json_error: has_media(content_type, JSON),
             headers,
+            http_trailers: false,
         });
         Ok(())
     }
@@ -282,11 +287,7 @@ impl<'a, M, R> ServerStream<'a, M, R> {
     #[cfg(feature = "bidirectional")]
     pub(super) fn expect_http_trailers(&mut self) {
         self.reader.message_flags_only = true;
-    }
-
-    #[cfg(feature = "bidirectional")]
-    pub(super) const fn limits(&self) -> &'a Limits {
-        self.limits
+        self.head.http_trailers = true;
     }
 
     /// Leading metadata from the HTTP response.
@@ -364,6 +365,11 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
                 self.record_end(end)?;
                 Ok(None)
             }
+            None if self.head.http_trailers => {
+                let end = self.body.read_response_trailers(self.limits).await?;
+                self.record_end(end)?;
+                Ok(None)
+            }
             None => Err(EnvelopeError::MissingEnd.into()),
         }
     }
@@ -387,13 +393,15 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
 
     pub(super) fn record_end(&mut self, end: EndStream) -> Result<(), CallError<R::Error>> {
         self.trailers = Some(end.metadata);
+        if self.head.http_trailers || end.error.is_none() {
+            self.state = State::Finished;
+        }
         if let Some(status) = end.error {
             return Err(CallError::Remote {
                 status,
                 http_status: 200,
             });
         }
-        self.state = State::Finished;
         Ok(())
     }
 }

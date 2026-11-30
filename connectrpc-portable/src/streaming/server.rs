@@ -705,6 +705,20 @@ pub trait ServerTransport: BodyRead + BodyWrite<Error = <Self as BodyRead>::Erro
         &mut self,
         head: ResponseHead<'_>,
     ) -> Result<(), TransportError<<Self as BodyRead>::Error>>;
+
+    /// Whether this transport sends the terminal status in HTTP trailers.
+    fn response_uses_http_trailers(&self) -> bool {
+        false
+    }
+
+    /// Send terminal HTTP trailers for a response using native status.
+    async fn finish_trailers(
+        &mut self,
+        _end: &EndStream,
+        _limits: &Limits,
+    ) -> Result<(), CallError<<Self as BodyRead>::Error>> {
+        Err(EnvelopeError::Direction.into())
+    }
 }
 
 /// Sends a streaming HTTP response independently of the request body.
@@ -742,6 +756,18 @@ pub trait ResponseTransport: BodyWrite {
 }
 
 impl<T: ServerTransport> ResponseTransport for T {
+    fn uses_http_trailers(&self) -> bool {
+        self.response_uses_http_trailers()
+    }
+
+    async fn finish_http_trailers(
+        &mut self,
+        end: &EndStream,
+        limits: &Limits,
+    ) -> Result<(), CallError<<Self as BodyWrite>::Error>> {
+        self.finish_trailers(end, limits).await
+    }
+
     async fn start_response(
         &mut self,
         head: ResponseHead<'_>,

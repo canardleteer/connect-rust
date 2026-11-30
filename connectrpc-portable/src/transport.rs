@@ -31,6 +31,18 @@ pub trait BodyRead {
     /// Read bytes into the supplied slice. Return zero for an empty slice
     /// or a complete end-of-body. Report truncated HTTP framing as an error.
     async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Self::Error>>;
+
+    /// Read the terminal status after DATA ends on a trailer-terminated RPC.
+    ///
+    /// Adapters that accept a response head with HTTP trailers report their
+    /// decoded status and metadata here.
+    #[cfg(feature = "streaming")]
+    async fn read_response_trailers(
+        &mut self,
+        _limits: &crate::Limits,
+    ) -> Result<crate::streaming::EndStream, crate::streaming::CallError<Self::Error>> {
+        Err(crate::streaming::EnvelopeError::MissingEnd.into())
+    }
 }
 
 /// Check a body reader against the length declared by the HTTP adapter.

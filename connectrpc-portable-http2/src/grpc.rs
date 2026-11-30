@@ -20,6 +20,8 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode, utf8_percent_encode};
 use crate::{Endpoint, Error, Fields, Rx, Tx, header_views, wake};
 
 mod detail;
+mod streaming;
+pub use streaming::GrpcStreamingExchange;
 
 const MEDIA: Header<'static> = Header::new("content-type", b"application/grpc");
 const CONNECT_PROTO: &[u8] = b"application/connect+proto";
@@ -304,6 +306,13 @@ impl BodyRead for GrpcRx {
     async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Error>> {
         self.receive.read(output).await
     }
+
+    async fn read_response_trailers(
+        &mut self,
+        limits: &Limits,
+    ) -> Result<EndStream, CallError<Error>> {
+        self.read_grpc_trailers(limits).await
+    }
 }
 
 impl ResetStream for GrpcRx {
@@ -384,7 +393,7 @@ impl ResponseBody for GrpcRx {
         &mut self,
         limits: &Limits,
     ) -> Result<EndStream, CallError<Error>> {
-        self.read_grpc_trailers(limits).await
+        self.read_response_trailers(limits).await
     }
 }
 
@@ -437,6 +446,42 @@ impl GrpcExchange {
     /// Take the independent request reader and native gRPC response writer.
     pub fn into_bodies(self) -> (Rx<Server>, GrpcTx) {
         (self.input, self.output)
+    }
+
+    /// Reject a failed request preparation without invoking the service.
+    ///
+    /// # Errors
+    /// Returns a failure sending the terminal response.
+    pub async fn reject_request(
+        mut self,
+        error: CallError<Error>,
+        limits: &Limits,
+    ) -> Result<(), CallError<Error>> {
+        let code = match &error {
+            CallError::Body(BodyError::Transport(TransportError::Io(Error::Grpc(
+                GrpcError::Media,
+            )))) => {
+                return self.output.end_grpc(415, &[]);
+            }
+            CallError::Body(BodyError::Transport(TransportError::Io(Error::Grpc(
+                GrpcError::Headers | GrpcError::Encoding,
+            )))) => Code::Unimplemented,
+            CallError::Protocol(ProtocolError::Metadata(MetadataError::Limit)) => {
+                Code::ResourceExhausted
+            }
+            _ => Code::InvalidArgument,
+        };
+        let mut status = Status::new(code);
+        status.message = Some(error.to_string());
+        self.output
+            .finish_http_trailers(
+                &EndStream {
+                    error: Some(status),
+                    ..EndStream::default()
+                },
+                limits,
+            )
+            .await
     }
 }
 

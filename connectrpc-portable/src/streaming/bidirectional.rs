@@ -282,18 +282,7 @@ impl<M: HasMessageView, R: ResponseBody> Receiver<'_, M, R> {
             _ => unreachable!(),
         };
 
-        let mut result = stream.next(receive).await;
-        if matches!(result, Err(CallError::Envelope(EnvelopeError::MissingEnd)))
-            && stream.body_mut().get().uses_http_trailers()
-        {
-            let limits = stream.limits();
-            let end = stream
-                .body_mut()
-                .get()
-                .receive_http_trailers(limits)
-                .await?;
-            result = stream.record_end(end).map(|()| None);
-        }
+        let result = stream.next(receive).await;
         match &result {
             Ok(Some(_)) => self.state = Incoming::Body(stream),
             Ok(None) | Err(CallError::Remote { .. }) => {
@@ -347,10 +336,17 @@ impl<T: ResetStream> Drop for ResetOnDrop<T> {
     }
 }
 
-impl<T: BodyRead + ResetStream> BodyRead for ResetOnDrop<T> {
+impl<T: ResponseBody> BodyRead for ResetOnDrop<T> {
     type Error = T::Error;
 
     async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<T::Error>> {
         self.body.read(output).await
+    }
+
+    async fn read_response_trailers(
+        &mut self,
+        limits: &Limits,
+    ) -> Result<EndStream, CallError<T::Error>> {
+        self.body.receive_http_trailers(limits).await
     }
 }

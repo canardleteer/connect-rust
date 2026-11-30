@@ -319,8 +319,9 @@ transport and drive its endpoint as above. Accept server calls with
 `accept_grpc()`. With the `unary` feature, use `dispatch_unary` to read one
 framed request and pass it to the generated server's `dispatch_prepared`
 method. A successful unary reply contains one message, which may encode to
-zero bytes. For bidirectional calls, prepare the exchange with
-`request(&limits)` and pass `into_bodies()` to the generated dispatcher.
+zero bytes. For server-streaming and bidirectional calls, prepare the exchange
+with `request(&limits)`. Pass `into_streaming()` to generated server-streaming
+dispatch, or pass `into_bodies()` to bidirectional dispatch.
 
 The server's `ResponseWriter::start` sends leading metadata. Return an
 `EndStream` to send status and terminal metadata in HTTP/2 trailers. The

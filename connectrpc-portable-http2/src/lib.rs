@@ -52,7 +52,7 @@ mod unary;
 #[cfg(all(feature = "grpc", feature = "unary"))]
 pub use grpc::GrpcUnaryError;
 #[cfg(feature = "grpc")]
-pub use grpc::{GrpcDial, GrpcError, GrpcExchange, GrpcRx, GrpcTx};
+pub use grpc::{GrpcDial, GrpcError, GrpcExchange, GrpcRx, GrpcStreamingExchange, GrpcTx};
 pub use streaming::StreamingExchange;
 #[cfg(feature = "unary")]
 pub use unary::{UnaryError, UnaryExchange};
