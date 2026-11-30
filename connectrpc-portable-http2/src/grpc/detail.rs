@@ -5,7 +5,7 @@ use base64::{
     alphabet::STANDARD,
     engine::{DecodePaddingMode, GeneralPurpose, general_purpose::NO_PAD},
 };
-use buffa::Message;
+use buffa::{DecodeError, Message};
 use buffa_types::google::protobuf::Any;
 use connectrpc_portable::{
     ErrorDetail, Limits, MetadataError, Status,
@@ -45,10 +45,18 @@ pub(super) fn validate(value: &[u8], limits: &Limits) -> Result<(), CallError<Er
 
 pub(super) fn parse(value: &[u8], limits: &Limits) -> Result<Vec<ErrorDetail>, CallError<Error>> {
     let bytes = decode(value, limits.max_error_bytes)?;
-    let rich: RichStatus = limits
-        .decode
-        .decode_from_slice(&bytes)
-        .map_err(|_| invalid(GrpcError::Status))?;
+    let rich: RichStatus = match limits.decode.decode_from_slice(&bytes) {
+        Ok(rich) => rich,
+        Err(
+            DecodeError::MessageTooLarge
+            | DecodeError::RecursionLimitExceeded
+            | DecodeError::ElementMemoryLimitExceeded
+            | DecodeError::UnknownFieldLimitExceeded,
+        ) => return Err(exhausted()),
+        // The numeric status and opaque trailing value remain available if
+        // the peer's bytes cannot be interpreted as google.rpc.Status.
+        Err(_) => return Ok(Vec::new()),
+    };
     Ok(rich
         .details
         .into_iter()
