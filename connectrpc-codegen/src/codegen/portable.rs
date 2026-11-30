@@ -84,6 +84,7 @@ pub(super) fn generate_file(
             client_name,
             server_name,
             service_name_const,
+            payload_trait_name,
             ..
         } = idents;
         let unary_gate = batch
@@ -95,6 +96,8 @@ pub(super) fn generate_file(
         let mut handlers = TokenStream::new();
         let mut calls = TokenStream::new();
         let mut dispatch = TokenStream::new();
+        let mut payload_handlers = TokenStream::new();
+        let mut payload_dispatch = TokenStream::new();
         for method in service.method.iter().filter(|method| is_unary(method)) {
             let name = method.name.as_deref().unwrap_or("");
             let method_ident = make_field_ident(&name.to_snake_case());
@@ -142,6 +145,59 @@ pub(super) fn generate_file(
                     &#descriptor, _body, output, _cache,
                     |message| #trait_name::#method_ident(&self.0, request, message),
                 ).await,
+            });
+            if batch.portable_unary_payloads {
+                payload_handlers.extend(quote! {
+                    /// Handle one request with a reply that may borrow its message bytes.
+                    async fn #method_ident<'message>(
+                        &'message self,
+                        context: &::connectrpc_portable::unary::Request<'_>,
+                        message: ::connectrpc_portable::unary::Decoded<'message, #input>,
+                    ) -> ::connectrpc_portable::unary::Response<
+                        ::connectrpc_portable::unary::Payload<'message, #response>,
+                    >;
+                });
+                payload_dispatch.extend(quote! {
+                    #path => request.handle_payload(
+                        &#descriptor, body, output, cache,
+                        |message| #payload_trait_name::#method_ident(&self.0, request, message),
+                    ).await,
+                });
+            }
+        }
+        if !payload_handlers.is_empty() {
+            output.extend(quote! {
+                #unary_gate
+                /// Portable unary handlers supporting borrowed and pre-encoded replies.
+                #[allow(async_fn_in_trait)]
+                pub trait #payload_trait_name {
+                    #payload_handlers
+                }
+
+                #unary_gate
+                impl<S: #payload_trait_name> #server_name<S> {
+                    /// Dispatch a validated request and encode its payload into caller storage.
+                    ///
+                    /// # Errors
+                    ///
+                    /// Returns a codec, encoding, or header error when the reply cannot be sent.
+                    pub async fn dispatch_payload<'out>(
+                        &self,
+                        request: &::connectrpc_portable::unary::Request<'_>,
+                        body: &[u8],
+                        output: &'out mut [u8],
+                        cache: &mut ::buffa::SizeCache,
+                    ) -> ::core::result::Result<
+                        ::connectrpc_portable::unary::WireResponse<'out>,
+                        ::connectrpc_portable::unary::ResponseError,
+                    > {
+                        match request.path() {
+                            #payload_dispatch
+                            _ => ::connectrpc_portable::unary::RequestError::Procedure
+                                .reply(request.limits(), output),
+                        }
+                    }
+                }
             });
         }
         let client_gate = client_gate(batch);

@@ -1,7 +1,7 @@
 use alloc::string::ToString;
 use core::future::Future;
 
-use buffa::{DecodeError, HasMessageView, Message, SizeCache};
+use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 
 #[cfg(feature = "json")]
 use super::JsonError;
@@ -12,6 +12,23 @@ use crate::{
     protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, read_body},
 };
+
+/// A unary reply that can reuse borrowed storage.
+pub enum Payload<'a, M: HasMessageView> {
+    /// Encode an owned message using the request's codec.
+    Owned(M),
+    /// Encode a protobuf view directly into response scratch.
+    Borrowed(M::View<'a>),
+    /// Copy an already encoded bare message into response scratch.
+    ///
+    /// The handler is responsible for supplying a valid encoding of `M`.
+    PreEncoded {
+        /// Codec of the supplied bytes. It must match the request's codec.
+        codec: Codec,
+        /// Encoded message bytes.
+        bytes: &'a [u8],
+    },
+}
 
 /// Validated unary request headers and the deadline budget.
 ///
@@ -165,16 +182,101 @@ impl<'a> Request<'a> {
             Err(error) => return error.reply(self.limits, output),
         };
         let response = handler(message).await;
+        response.encode_with(
+            self.limits,
+            output,
+            self.codec.content_type(),
+            |message, output| self.encode_owned(method, message, output, cache),
+        )
+    }
+
+    /// Invoke a handler that can return an owned, borrowed, or pre-encoded payload.
+    ///
+    /// A borrowed view requires protobuf. A pre-encoded payload must use the
+    /// negotiated codec and fit both the wire limit and the supplied output.
+    ///
+    /// # Errors
+    ///
+    /// Returns a local encoding or header failure before producing a wire response.
+    pub async fn handle_payload<'body, 'out, In: HasMessageView, Out: HasMessageView, F>(
+        &self,
+        method: &Method<In, Out>,
+        body: &'body [u8],
+        output: &'out mut [u8],
+        cache: &mut SizeCache,
+        handler: impl FnOnce(Decoded<'body, In>) -> F,
+    ) -> Result<WireResponse<'out>, ResponseError>
+    where
+        F: Future<Output = Response<Payload<'body, Out>>>,
+        Out::View<'body>: ViewEncode<'body>,
+    {
+        let message = match self.decode(method, body) {
+            Ok(message) => message,
+            Err(error) => return error.reply(self.limits, output),
+        };
+        handler(message).await.encode_with(
+            self.limits,
+            output,
+            self.codec.content_type(),
+            |payload, output| match payload {
+                Payload::Owned(message) => self.encode_owned(method, message, output, cache),
+                Payload::Borrowed(view) => {
+                    self.check_payload_codec(Codec::Proto)?;
+                    Ok(binary::encode_view(
+                        view,
+                        output,
+                        self.limits.max_response_bytes,
+                        cache,
+                    )?)
+                }
+                Payload::PreEncoded { codec, bytes } => {
+                    self.check_payload_codec(*codec)?;
+                    let needed = bytes.len();
+                    let limit = self.limits.max_response_bytes;
+                    if needed > limit {
+                        return Err(binary::EncodeError::WireLimit { needed, limit }.into());
+                    }
+                    let capacity = output.len();
+                    output
+                        .get_mut(..needed)
+                        .ok_or(binary::EncodeError::OutputTooSmall { needed, capacity })?
+                        .copy_from_slice(bytes);
+                    Ok(needed)
+                }
+            },
+        )
+    }
+
+    fn check_payload_codec(&self, actual: Codec) -> Result<(), ResponseError> {
+        if self.codec != actual {
+            return Err(ResponseError::PayloadCodec {
+                expected: self.codec,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    fn encode_owned<In, Out: Message>(
+        &self,
+        _method: &Method<In, Out>,
+        message: &Out,
+        output: &mut [u8],
+        cache: &mut SizeCache,
+    ) -> Result<usize, ResponseError> {
         match self.codec {
-            Codec::Proto => response.encode(self.limits, output, cache),
+            Codec::Proto => Ok(binary::encode(
+                message,
+                output,
+                self.limits.max_response_bytes,
+                cache,
+            )?),
             #[cfg(feature = "json")]
-            Codec::Json => response.encode_with(self.limits, output, JSON, |message, output| {
-                Ok(method
-                    .json_response
-                    .as_ref()
-                    .ok_or(JsonError::Unavailable)?
-                    .encode(message, output, self.limits.max_response_bytes)?)
-            }),
+            Codec::Json => Ok(_method
+                .json_response
+                .as_ref()
+                .ok_or(JsonError::Unavailable)?
+                .encode(message, output, self.limits.max_response_bytes)?),
         }
     }
 }
@@ -277,7 +379,9 @@ impl<M: Message> Response<M> {
             )?)
         })
     }
+}
 
+impl<M> Response<M> {
     fn encode_with<'a>(
         self,
         limits: &Limits,
@@ -319,6 +423,14 @@ pub enum ResponseError {
     /// The response does not fit the body or caller storage budget.
     #[error(transparent)]
     Encode(#[from] binary::EncodeError),
+    /// The selected reply payload uses a codec different from the negotiated codec.
+    #[error("reply payload uses {actual:?}, expected {expected:?}")]
+    PayloadCodec {
+        /// The negotiated codec.
+        expected: Codec,
+        /// The codec used by the handler's reply.
+        actual: Codec,
+    },
     /// The response could not be serialized as ProtoJSON within its limits.
     #[cfg(feature = "json")]
     #[error(transparent)]

@@ -117,6 +117,13 @@ impl Config {
         self
     }
 
+    /// Emit additional portable unary handlers for borrowed and encoded replies.
+    #[must_use]
+    pub fn portable_unary_payloads(mut self, enabled: bool) -> Self {
+        self.options.portable_unary_payloads = enabled;
+        self
+    }
+
     /// Generate portable streaming bindings behind a consumer Cargo feature.
     ///
     /// Forward this feature to `connectrpc-portable/streaming`.

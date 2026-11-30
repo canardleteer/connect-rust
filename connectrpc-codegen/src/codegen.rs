@@ -55,6 +55,8 @@ pub struct Options {
     pub portable_json_feature: Option<String>,
     /// Optional consumer Cargo feature for the portable unary bindings.
     pub portable_unary_feature: Option<String>,
+    /// Emit additional portable unary handlers for borrowed and encoded replies.
+    pub portable_unary_payloads: bool,
     /// Consumer Cargo feature that enables portable streaming bindings.
     pub portable_streaming_feature: Option<String>,
     /// Consumer Cargo feature that enables portable bidirectional bindings.
@@ -162,6 +164,7 @@ impl Default for Options {
             profile: Profile::default(),
             portable_json_feature: None,
             portable_unary_feature: None,
+            portable_unary_payloads: false,
             portable_streaming_feature: None,
             portable_bidirectional_feature: None,
             buffa,
@@ -217,6 +220,9 @@ fn emit_service_files(
     {
         anyhow::bail!("encodable_impls=all_messages requires the hosted profile");
     }
+    if options.portable_unary_payloads && options.profile != Profile::Portable {
+        anyhow::bail!("portable_unary_payloads requires the portable profile");
+    }
     for (name, feature) in [
         ("portable_json_feature", &options.portable_json_feature),
         ("portable_unary_feature", &options.portable_unary_feature),
@@ -253,6 +259,7 @@ fn emit_service_files(
         profile: options.profile,
         portable_json_feature: options.portable_json_feature.clone(),
         portable_unary_feature: options.portable_unary_feature.clone(),
+        portable_unary_payloads: options.portable_unary_payloads,
         portable_streaming_feature: options.portable_streaming_feature.clone(),
         portable_bidirectional_feature: options.portable_bidirectional_feature.clone(),
         colliding_aliases: collect_alias_collisions(proto_file, file_to_generate),
@@ -662,6 +669,7 @@ pub fn generate_services(
 /// - `portable_json_feature=<name>` — attach portable ProtoJSON codecs when
 ///   the consumer enables the named Cargo feature.
 /// - `portable_unary_feature=<name>` — gate portable unary bindings.
+/// - `portable_unary_payloads` — emit optional handlers for portable unary payloads.
 /// - `portable_streaming_feature=<name>` — emit portable streaming bindings
 ///   under the named consumer Cargo feature.
 /// - `portable_bidirectional_feature=<name>` — emit portable bidirectional
@@ -795,6 +803,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                 // needs it: whoever's schema was too large to decode.
             } else {
                 match opt {
+                    "portable_unary_payloads" => options.portable_unary_payloads = true,
                     "file_per_package" => options.buffa.file_per_package = true,
                     "strict_utf8_mapping" => options.buffa.strict_utf8_mapping = true,
                     "no_json" => options.buffa.generate_json = false,
@@ -806,7 +815,7 @@ pub fn generate(request: &CodeGeneratorRequest) -> Result<CodeGeneratorResponse>
                              buffa_module=<rust_path>, extern_path=<proto>=<rust>, \
                              profile=<hosted|portable>, portable_json_feature=<name>, \
                              portable_unary_feature=<name>, portable_streaming_feature=<name>, \
-                             portable_bidirectional_feature=<name>, \
+                             portable_bidirectional_feature=<name>, portable_unary_payloads, \
                              encodable_impls=<all_messages|outputs>, \
                              {mem}=<bytes|unlimited>, \
                              file_per_package, strict_utf8_mapping, no_json, \
@@ -1050,6 +1059,7 @@ struct BatchState {
     profile: Profile,
     portable_json_feature: Option<String>,
     portable_unary_feature: Option<String>,
+    portable_unary_payloads: bool,
     portable_streaming_feature: Option<String>,
     portable_bidirectional_feature: Option<String>,
     /// Proto FQNs of output types whose `Encodable<M>` view impls have
@@ -1608,6 +1618,7 @@ struct ServiceIdents {
     register_marker_name: Ident,
     client_name: Ident,
     server_name: Ident,
+    payload_trait_name: Ident,
     streaming_trait_name: Ident,
     streaming_client_name: Ident,
     streaming_server_name: Ident,
@@ -1635,6 +1646,7 @@ impl ServiceIdents {
             register_marker_name: format_ident!("{}RegisterMarker", service_upper),
             client_name: format_ident!("{}Client", service_upper),
             server_name: format_ident!("{}Server", service_upper),
+            payload_trait_name: format_ident!("{}Payloads", service_upper),
             streaming_trait_name: format_ident!("{}Streaming", service_upper),
             streaming_client_name: format_ident!("{}StreamingClient", service_upper),
             streaming_server_name: format_ident!("{}StreamingServer", service_upper),
@@ -1714,6 +1726,8 @@ fn check_module_collisions(
         && service.method.iter().any(portable::is_streaming);
     let emit_bidirectional = batch.portable_bidirectional_feature.is_some()
         && service.method.iter().any(portable::is_bidirectional);
+    let emit_payloads =
+        batch.portable_unary_payloads && service.method.iter().any(portable::is_unary);
     let types = idents
         .types()
         .filter(|ident| {
@@ -1731,7 +1745,8 @@ fn check_module_collisions(
                 .then(|| idents.bidirectional_types())
                 .into_iter()
                 .flatten(),
-        );
+        )
+        .chain(emit_payloads.then_some(&idents.payload_trait_name));
     if let Some(root_types) = batch.root_types.get(package) {
         for ident in types.clone() {
             if let Some(prev) = root_types.get(&ident.to_string()) {
@@ -3085,8 +3100,21 @@ mod tests {
         let code = json.file[0].content.as_ref().unwrap();
         assert!(code.contains("#[cfg(feature = \"wire-json\")]"));
         assert!(code.contains(".with_json()"));
+        assert!(!code.contains("dispatch_payload"));
+        let payloads = generate(&request(
+            "buffa_module=crate::proto,profile=portable,portable_unary_payloads",
+        ))
+        .unwrap();
+        assert!(
+            payloads.file[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .contains("dispatch_payload")
+        );
         for parameter in [
             "buffa_module=crate::proto,profile=unsupported",
+            "buffa_module=crate::proto,portable_unary_payloads",
             "buffa_module=crate::proto,profile=portable,encodable_impls=all_messages",
             "buffa_module=crate::proto,portable_json_feature=wire-json",
             "buffa_module=crate::proto,profile=portable,portable_json_feature=invalid/name",

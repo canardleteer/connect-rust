@@ -13,4 +13,4 @@ pub use client::{
     CallError, Client, ClientBuffers, ClientTransport, RemoteError, Reply, ResponseReceiver,
     WireRequest,
 };
-pub use server::{Request, RequestError, ResponseError, WireResponse};
+pub use server::{Payload, Request, RequestError, ResponseError, WireResponse};
