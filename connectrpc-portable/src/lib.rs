@@ -46,4 +46,4 @@ pub use scratch::{Scratch, ScratchError};
 pub use status::DetailError;
 pub use status::{Code, ErrorDetail, Status};
 #[cfg(any(feature = "unary", feature = "streaming"))]
-pub use timeout::{InvalidTimeout, Timeout};
+pub use timeout::{DeadlinePolicy, InvalidTimeout, Timeout};

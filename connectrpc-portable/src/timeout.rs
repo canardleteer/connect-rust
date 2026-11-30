@@ -9,6 +9,36 @@ pub struct Timeout(u64);
 #[error("Connect timeout must fit in ten unsigned decimal milliseconds")]
 pub struct InvalidTimeout;
 
+/// Server limits for resolving an absolute call deadline in the adapter's clock.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DeadlinePolicy {
+    /// Relative budget when the request carries no wire timeout.
+    pub default_timeout: Option<Duration>,
+    /// Maximum relative budget, including when the request carries no timeout.
+    pub max_timeout: Option<Duration>,
+}
+
+impl DeadlinePolicy {
+    /// Select the earliest applicable deadline.
+    ///
+    /// `after` converts a relative budget from the current clock instant at
+    /// request preparation. It is called at most once. Keep the selected
+    /// deadline for the entire call, including reads, writes, and dispatch.
+    pub fn resolve<D: Ord>(
+        self,
+        caller: Option<D>,
+        wire: Option<Timeout>,
+        after: impl FnOnce(Duration) -> D,
+    ) -> Option<D> {
+        let requested = wire.map(Timeout::duration).or(self.default_timeout);
+        let budget = match (requested, self.max_timeout) {
+            (Some(requested), Some(cap)) => Some(requested.min(cap)),
+            (requested, cap) => requested.or(cap),
+        };
+        caller.into_iter().chain(budget.map(after)).min()
+    }
+}
+
 impl Timeout {
     /// Maximum permitted timeout in milliseconds.
     pub const MAX_MILLIS: u64 = 9_999_999_999;
