@@ -7,7 +7,7 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 use super::JsonError;
 use super::{Codec, Decoded, GetError, GetLimits, Method, ProtocolError, Response, get};
 use crate::{
-    Code, Header, Limits, Metadata, MetadataError, Status, Timeout, binary,
+    Code, Header, Limits, Metadata, MetadataError, RequestContext, Status, Timeout, binary,
     metadata::{reserved, validate_custom},
     protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, read_body},
@@ -44,6 +44,7 @@ pub struct Request<'a> {
     timeout: Option<Timeout>,
     codec: Codec,
     is_get: bool,
+    context: Option<&'a RequestContext<'a>>,
 }
 
 impl<'a> Request<'a> {
@@ -122,6 +123,7 @@ impl<'a> Request<'a> {
             timeout,
             codec,
             is_get,
+            context: None,
         })
     }
 
@@ -133,6 +135,18 @@ impl<'a> Request<'a> {
     /// The timeout to enforce, if the caller sent one.
     pub const fn timeout(&self) -> Option<Timeout> {
         self.timeout
+    }
+
+    /// Attach borrowed application context to this prepared request.
+    #[must_use]
+    pub const fn with_context(mut self, context: &'a RequestContext<'a>) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    /// The application context attached by the adapter, if any.
+    pub const fn context(&self) -> Option<&'a RequestContext<'a>> {
+        self.context
     }
 
     /// The endpoint limits that were applied during preparation.

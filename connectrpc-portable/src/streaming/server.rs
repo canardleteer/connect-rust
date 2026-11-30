@@ -8,7 +8,7 @@ use super::{
     Frame, MessageCodec, Method, ProtocolError, Response, State,
 };
 use crate::{
-    Code, Header, Limits, Metadata, MetadataError, Status, Timeout,
+    Code, Header, Limits, Metadata, MetadataError, RequestContext, Status, Timeout,
     metadata::reserved,
     protocol::{JSON, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, BodyWrite, TransportError, write_body},
@@ -21,6 +21,7 @@ pub struct Request<'a> {
     codec: Codec,
     timeout: Option<Timeout>,
     limits: &'a Limits,
+    context: Option<&'a RequestContext<'a>>,
 }
 
 impl<'a> Request<'a> {
@@ -61,6 +62,7 @@ impl<'a> Request<'a> {
             codec,
             timeout,
             limits,
+            context: None,
         })
     }
 
@@ -77,6 +79,18 @@ impl<'a> Request<'a> {
     /// The timeout budget the adapter applies to I/O and the handler.
     pub const fn timeout(&self) -> Option<Timeout> {
         self.timeout
+    }
+
+    /// Attach borrowed application context to this prepared request.
+    #[must_use]
+    pub const fn with_context(mut self, context: &'a RequestContext<'a>) -> Self {
+        self.context = Some(context);
+        self
+    }
+
+    /// The application context attached by the adapter, if any.
+    pub const fn context(&self) -> Option<&'a RequestContext<'a>> {
+        self.context
     }
 
     /// The codec of the request and successful response.

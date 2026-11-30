@@ -10,6 +10,8 @@ extern crate alloc;
 pub mod binary;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod codec;
+#[cfg(any(feature = "unary", feature = "streaming"))]
+mod context;
 mod limits;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod metadata;
@@ -27,6 +29,8 @@ pub mod transport;
 #[cfg(feature = "unary")]
 pub mod unary;
 
+#[cfg(any(feature = "unary", feature = "streaming"))]
+pub use context::RequestContext;
 pub use limits::Limits;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};

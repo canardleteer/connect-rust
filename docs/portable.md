@@ -87,6 +87,12 @@ type. Zero wire timeouts are rejected before dispatch. Larger timeouts
 must fit in ten decimal digits. Apply checked arithmetic when converting
 this budget to adapter ticks or absolute deadlines.
 
+An adapter can attach a borrowed `RequestContext` to a prepared unary or
+streaming request with `with_context`. Middleware and the generated handler
+can retrieve typed extensions and the absolute deadline through `context()`.
+Store the deadline as the adapter's clock instant type and enforce it in the
+adapter.
+
 Handlers receive `Decoded::Binary` with a view tied to input storage or
 `Decoded::Json` with an owned message. `Decoded::into_owned` lets a
 message outlive the buffers. If an adapter already holds a `Bytes`
