@@ -1,0 +1,799 @@
+#![no_std]
+
+//! Single-threaded HTTP/2 for generated bidirectional Connect calls.
+//!
+//! The caller drives a connected cleartext socket and polls the stream halves
+//! on the same executor thread. Give each socket its own [`Endpoint`]. Feed
+//! received bytes through [`Endpoint::input`] and pass successful socket writes
+//! to [`Endpoint::output`]. Use [`Endpoint::watch_driver`] before checking socket
+//! readiness so stream operations can wake the driver. Call
+//! [`Endpoint::disconnected`] when the socket ends, including on driver errors.
+//!
+//! The caller supplies the socket, deadlines, and per-call message storage.
+//! The adapter bounds connection and stream credit with [`CONFIG`]. It releases
+//! receive credit as the application reads a body and resets individual streams
+//! when their generated calls are canceled.
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::{collections::VecDeque, rc::Rc, string::String, vec::Vec};
+use core::{
+    cell::RefCell,
+    future::poll_fn,
+    task::{Context, Poll, Waker},
+};
+
+use connectrpc_portable::{
+    Header,
+    streaming::{
+        CallError, ResponseHead, ResponseTransport, UploadRequest, WireResponseHead,
+        bidirectional::{ClientTransport, ResetStream, ResponseBody},
+    },
+    transport::{BodyError, BodyRead, BodyWrite, TransportError},
+};
+use h2_net::{
+    ErrorCode,
+    conn::{
+        Client, ClientConn, Config, ConnError, Connection, Event, RequestParts, Role, Scheme,
+        SendError, Server, ServerConn,
+    },
+    frame::StreamId,
+};
+use http_net::OwnedRequestHead;
+
+/// Initial receive window per stream, in bytes.
+pub const WINDOW: u32 = 65_535;
+/// Configured output buffer limit, in bytes.
+pub const MAX_OUTPUT: u32 = 4096;
+/// Qualified two-stream configuration with manually released receive credit.
+pub const CONFIG: Config = Config::new()
+    .max_concurrent_streams(2)
+    .stream_window(WINDOW)
+    .connection_window(2 * WINDOW)
+    .max_output(MAX_OUTPUT)
+    .max_unread_answers(16)
+    .max_header_block(4096)
+    .max_header_list_size(4096)
+    .auto_release(false);
+
+const STREAMS: usize = 2;
+const FRAME_HEADER_BYTES: usize = 9;
+const SEGMENT: usize = 2048;
+/// Bytes in the receive blocks for a full, unconsumed stream window.
+pub const WINDOW_STORAGE: usize = (WINDOW as usize).div_ceil(SEGMENT) * SEGMENT;
+
+/// Cumulative wire I/O and high-water marks for one connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    /// Bytes fed to the HTTP/2 engine.
+    pub received: usize,
+    /// DATA bytes copied to receive blocks.
+    pub data_copies: usize,
+    /// Bytes copied to application buffers.
+    pub read_copies: usize,
+    /// Bytes moved to compact partially consumed blocks.
+    pub shifted_receive: usize,
+    /// Bytes accepted by the socket writer.
+    pub sent: usize,
+    /// Bytes remaining after writes and shifted inside the engine.
+    pub shifted: usize,
+    /// Largest pending output observed by the socket writer.
+    pub peak_output: usize,
+    /// Largest aggregate queued application body data.
+    pub peak_queued: usize,
+    /// Write polls blocked by flow credit or pending output.
+    pub write_stalls: usize,
+    /// Resets received from the peer.
+    pub remote_resets: usize,
+}
+
+/// Failure from the adapter or its HTTP/2 engine.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The engine could not send a frame.
+    #[error(transparent)]
+    Engine(#[from] SendError),
+    /// The engine terminated the connection.
+    #[error(transparent)]
+    Connection(#[from] ConnError),
+    /// All local stream slots are occupied.
+    #[error("HTTP/2 exceeded the adapter's stream capacity")]
+    Capacity,
+    /// The engine could not accept the supplied input.
+    #[error("HTTP/2 input accepted {actual} of {expected} bytes")]
+    Input { expected: usize, actual: usize },
+    /// Data exceeded the stream receive window.
+    #[error("HTTP/2 receive would queue {size} bytes")]
+    Receive { size: usize },
+    /// Receive block allocation failed.
+    #[error("unable to allocate {capacity} bytes for HTTP/2 receive")]
+    Allocation { capacity: usize },
+}
+
+type Fields = Vec<(String, Vec<u8>)>;
+
+/// Receive credit bounds the queued bytes. Fixed blocks keep growth from
+/// requesting two overlapping window-sized allocations on bare metal.
+#[derive(Default)]
+struct Queue {
+    blocks: VecDeque<Vec<u8>>,
+    consumed: usize,
+    len: usize,
+}
+
+impl Queue {
+    fn push(&mut self, mut input: &[u8]) -> Result<usize, Error> {
+        let size = self.len + input.len();
+        if size > WINDOW as usize {
+            return Err(Error::Receive { size });
+        }
+        let mut shifted = 0;
+        if self.blocks.len() == 1 && self.consumed != 0 && size <= SEGMENT {
+            let block = self.blocks.front_mut().unwrap();
+            if block.len() + input.len() > SEGMENT {
+                block.copy_within(self.consumed.., 0);
+                block.truncate(self.len);
+                self.consumed = 0;
+                shifted = self.len;
+            }
+        }
+        while !input.is_empty() {
+            if self
+                .blocks
+                .back()
+                .is_none_or(|block| block.len() == SEGMENT)
+            {
+                self.blocks
+                    .try_reserve(1)
+                    .map_err(|_| Error::Allocation { capacity: SEGMENT })?;
+                let mut block = Vec::new();
+                block
+                    .try_reserve_exact(SEGMENT)
+                    .map_err(|_| Error::Allocation { capacity: SEGMENT })?;
+                self.blocks.push_back(block);
+            }
+            let last = self.blocks.back_mut().unwrap();
+            let count = input.len().min(SEGMENT - last.len());
+            last.extend_from_slice(&input[..count]);
+            input = &input[count..];
+            self.len += count;
+        }
+        Ok(shifted)
+    }
+
+    fn read(&mut self, output: &mut [u8]) -> usize {
+        let size = output.len().min(self.len);
+        let mut remaining = &mut output[..size];
+        while !remaining.is_empty() {
+            let block = self.blocks.front().unwrap();
+            let available = &block[self.consumed..];
+            let count = remaining.len().min(available.len());
+            remaining[..count].copy_from_slice(&available[..count]);
+            remaining = &mut remaining[count..];
+            self.consumed += count;
+            if self.consumed == block.len() {
+                self.blocks.pop_front();
+                self.consumed = 0;
+            }
+        }
+        self.len -= size;
+        size
+    }
+
+    fn capacity(&self) -> usize {
+        self.blocks.len() * SEGMENT
+    }
+}
+
+struct Slot {
+    id: StreamId,
+    request: Option<OwnedRequestHead>,
+    response: Option<(u16, Fields)>,
+    queued: Queue,
+    inbound_end: bool,
+    outbound_end: bool,
+    error: Option<TransportError<Error>>,
+    writer_canceled: bool,
+    halves: u8,
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+}
+
+impl Slot {
+    fn new(id: StreamId) -> Self {
+        Self {
+            id,
+            request: None,
+            response: None,
+            queued: Queue::default(),
+            inbound_end: false,
+            outbound_end: false,
+            error: None,
+            writer_canceled: false,
+            halves: 2,
+            reader: None,
+            writer: None,
+        }
+    }
+
+    fn receive(&mut self, data: &[u8], ended: bool) -> Result<usize, Error> {
+        let shifted = self.queued.push(data)?;
+        self.inbound_end = ended;
+        wake(&mut self.reader);
+        Ok(shifted)
+    }
+
+    fn cancel(&mut self, error: TransportError<Error>) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+        self.queued = Queue::default();
+        self.request = None;
+        self.response = None;
+        wake(&mut self.reader);
+        wake(&mut self.writer);
+    }
+
+    fn error(&self) -> Result<(), TransportError<Error>> {
+        match self.error {
+            None => Ok(()),
+            Some(TransportError::Io(error)) => Err(TransportError::Io(error)),
+            Some(TransportError::Truncated) => Err(TransportError::Truncated),
+            Some(_) => Err(TransportError::Canceled),
+        }
+    }
+}
+
+fn wake(slot: &mut Option<Waker>) {
+    if let Some(waker) = slot.take() {
+        waker.wake();
+    }
+}
+
+fn watch(slot: &mut Option<Waker>, cx: &Context<'_>) {
+    if let Some(waker) = slot {
+        waker.clone_from(cx.waker());
+    } else {
+        *slot = Some(cx.waker().clone());
+    }
+}
+
+struct State<R: Role> {
+    engine: Connection<R>,
+    slots: Vec<Slot>,
+    driver: Option<Waker>,
+    acceptor: Option<Waker>,
+    ended: bool,
+    stats: Stats,
+}
+
+impl<R: Role> State<R> {
+    fn slot(&mut self, id: StreamId) -> Result<&mut Slot, TransportError<Error>> {
+        self.slots
+            .iter_mut()
+            .find(|slot| slot.id == id)
+            .ok_or(TransportError::Canceled)
+    }
+
+    fn reset(&mut self, id: StreamId, code: ErrorCode) {
+        if let Ok(slot) = self.slot(id) {
+            slot.cancel(TransportError::Canceled);
+        }
+        self.engine.reset(id, code);
+        wake(&mut self.driver);
+        wake(&mut self.acceptor);
+    }
+
+    fn release_half(&mut self, id: StreamId) {
+        if let Some(index) = self.slots.iter().position(|slot| slot.id == id) {
+            let slot = &mut self.slots[index];
+            slot.halves -= 1;
+            if slot.halves == 0 {
+                let slot = self.slots.swap_remove(index);
+                if !(slot.inbound_end && slot.outbound_end) {
+                    let code = if !R::CLIENT && slot.outbound_end {
+                        ErrorCode::NO_ERROR
+                    } else {
+                        ErrorCode::CANCEL
+                    };
+                    self.reset(id, code);
+                }
+            }
+        }
+    }
+
+    fn events(&mut self) -> Result<(), Error> {
+        while let Some(event) = self.engine.poll()? {
+            let slots = &mut self.slots;
+            match event {
+                Event::Request {
+                    stream,
+                    head,
+                    end_stream,
+                    ..
+                } => {
+                    if slots.len() == STREAMS {
+                        self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
+                    } else {
+                        let mut slot = Slot::new(stream);
+                        slot.request = Some(head);
+                        slot.inbound_end = end_stream;
+                        slots.push(slot);
+                        wake(&mut self.acceptor);
+                    }
+                }
+                Event::Response {
+                    stream,
+                    status,
+                    fields,
+                    end_stream,
+                } => {
+                    if let Some(slot) = slots
+                        .iter_mut()
+                        .find(|slot| slot.id == stream && slot.error.is_none())
+                    {
+                        let fields = fields
+                            .iter()
+                            .filter(|field| !field.name.starts_with(b":"))
+                            .map(|field| {
+                                let name =
+                                    core::str::from_utf8(field.name).expect("HTTP/2 field name");
+                                (name.into(), field.value.to_vec())
+                            })
+                            .collect();
+                        slot.response = Some((status, fields));
+                        slot.inbound_end = end_stream;
+                        wake(&mut slot.reader);
+                    }
+                }
+                Event::Data {
+                    stream,
+                    data,
+                    end_stream,
+                } => {
+                    if let Some(slot) = slots
+                        .iter_mut()
+                        .find(|slot| slot.id == stream && slot.error.is_none())
+                    {
+                        self.stats.shifted_receive = self
+                            .stats
+                            .shifted_receive
+                            .saturating_add(slot.receive(data, end_stream)?);
+                        self.stats.data_copies = self.stats.data_copies.saturating_add(data.len());
+                        let queued = slots.iter().map(|slot| slot.queued.len).sum();
+                        self.stats.peak_queued = self.stats.peak_queued.max(queued);
+                    }
+                }
+                Event::Trailers { stream, .. } => {
+                    if let Ok(slot) = self.slot(stream) {
+                        slot.inbound_end = true;
+                        wake(&mut slot.reader);
+                    }
+                }
+                Event::Reset {
+                    stream,
+                    code,
+                    remote,
+                } => {
+                    self.stats.remote_resets =
+                        self.stats.remote_resets.saturating_add(usize::from(remote));
+                    if let Some(index) = slots.iter().position(|slot| slot.id == stream) {
+                        let slot = &mut slots[index];
+                        if slot.request.is_some() {
+                            slots.swap_remove(index);
+                        } else if R::CLIENT && slot.inbound_end && code == ErrorCode::NO_ERROR {
+                            slot.writer_canceled = true;
+                            wake(&mut slot.writer);
+                        } else {
+                            slot.cancel(TransportError::Canceled);
+                        }
+                    }
+                }
+                Event::Writable { stream } => {
+                    if let Ok(slot) = self.slot(stream) {
+                        wake(&mut slot.writer);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared connection state. Each method releases its borrow before yielding.
+pub struct Endpoint<R: Role> {
+    state: Rc<RefCell<State<R>>>,
+}
+
+impl<R: Role> Clone for Endpoint<R> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl<R: Role> Endpoint<R> {
+    fn new(engine: Connection<R>) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(State {
+                engine,
+                slots: Vec::new(),
+                driver: None,
+                acceptor: None,
+                ended: false,
+                stats: Stats::default(),
+            })),
+        }
+    }
+
+    /// Register the driver waker for output and receive-credit changes.
+    pub fn watch_driver(&self, cx: &Context<'_>) {
+        watch(&mut self.state.borrow_mut().driver, cx);
+    }
+
+    /// Feed one socket read and route all available engine events.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if input does not fit or the connection fails. Use
+    /// bounded socket reads and drain pending output between reads. Close the
+    /// connection and call [Self::disconnected] after an error.
+    pub fn input(&self, input: &[u8]) -> Result<(), Error> {
+        let mut state = self.state.borrow_mut();
+        let count = state.engine.feed(input);
+        if count != input.len() {
+            return Err(Error::Input {
+                expected: input.len(),
+                actual: count,
+            });
+        }
+        state.stats.received = state.stats.received.saturating_add(count);
+        state.events()
+    }
+
+    /// Pass pending bytes to one synchronous socket write and consume its count.
+    ///
+    /// The callback must not re-enter this endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the writer's error without consuming any bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the writer reports more bytes than it received.
+    pub fn output<E>(&self, write: impl FnOnce(&[u8]) -> Result<usize, E>) -> Result<usize, E> {
+        let mut state = self.state.borrow_mut();
+        let available = state.engine.output().len();
+        if available == 0 {
+            return Ok(0);
+        }
+        let written = write(state.engine.output())?;
+        assert!(written <= available);
+        state.engine.consume_output(written);
+        let stats = &mut state.stats;
+        stats.sent = stats.sent.saturating_add(written);
+        stats.shifted = stats.shifted.saturating_add(available - written);
+        stats.peak_output = stats.peak_output.max(available);
+        if written != 0 {
+            for slot in &mut state.slots {
+                wake(&mut slot.writer);
+            }
+        }
+        Ok(written)
+    }
+
+    /// Number of bytes the driver can write to the socket.
+    pub fn output_len(&self) -> usize {
+        self.state.borrow().engine.output().len()
+    }
+
+    /// Start a graceful HTTP/2 shutdown. Keep driving the socket until done.
+    pub fn shutdown(&self) {
+        let mut state = self.state.borrow_mut();
+        state.engine.shutdown();
+        wake(&mut state.driver);
+    }
+
+    /// Whether the engine has finished and all pending output was consumed.
+    pub fn is_done(&self) -> bool {
+        let state = self.state.borrow();
+        state.engine.is_done() && state.engine.output().is_empty()
+    }
+
+    /// Notify waiting operations that the driver retired the socket.
+    pub fn disconnected(&self) {
+        let mut state = self.state.borrow_mut();
+        state.ended = true;
+        for slot in &mut state.slots {
+            if !slot.inbound_end {
+                slot.cancel(TransportError::Truncated);
+            }
+            wake(&mut slot.writer);
+        }
+        wake(&mut state.acceptor);
+    }
+
+    /// Snapshot the connection counters.
+    pub fn stats(&self) -> Stats {
+        self.state.borrow().stats
+    }
+
+    /// Return the number of adapter slots and the engine stream count.
+    pub fn active(&self) -> (usize, usize) {
+        let state = self.state.borrow();
+        (state.slots.len(), state.engine.open_streams())
+    }
+
+    /// Return queued body bytes and reserved receive block bytes.
+    pub fn queued(&self) -> (usize, usize) {
+        let state = self.state.borrow();
+        (
+            state.slots.iter().map(|slot| slot.queued.len).sum(),
+            state.slots.iter().map(|slot| slot.queued.capacity()).sum(),
+        )
+    }
+
+    fn halves(&self, id: StreamId) -> (Tx<R>, Rx<R>) {
+        (
+            Tx {
+                endpoint: self.clone(),
+                id,
+            },
+            Rx {
+                endpoint: self.clone(),
+                id,
+            },
+        )
+    }
+}
+
+/// Client transport for generated bidirectional calls.
+pub struct Dial {
+    /// Shared endpoint for the caller's socket driver.
+    pub endpoint: Endpoint<Client>,
+    /// Cleartext HTTP authority for outgoing requests.
+    pub authority: String,
+}
+
+impl Dial {
+    /// Start a client endpoint with the qualified configuration.
+    pub fn new(authority: String) -> Self {
+        Self {
+            endpoint: Endpoint::client(),
+            authority,
+        }
+    }
+}
+
+impl ClientTransport for Dial {
+    type Error = Error;
+    type Send<'a> = Tx<Client>;
+    type Receive<'a> = Rx<Client>;
+
+    async fn open(
+        &self,
+        request: UploadRequest<'_>,
+    ) -> Result<(Tx<Client>, Rx<Client>), CallError<Error>> {
+        let fields: Vec<_> = request
+            .headers()
+            .map(|field| (field.name, field.value))
+            .collect();
+        let mut state = self.endpoint.state.borrow_mut();
+        if state.ended || state.slots.len() == STREAMS {
+            return Err(BodyError::Transport(TransportError::Io(Error::Capacity)).into());
+        }
+        let id = state
+            .engine
+            .send_request(
+                &RequestParts {
+                    method: "POST",
+                    scheme: Scheme::Http,
+                    authority: &self.authority,
+                    path: request.path(),
+                    fields: &fields,
+                },
+                false,
+            )
+            .map_err(|error| BodyError::Transport(TransportError::Io(error.into())))?;
+        state.slots.push(Slot::new(id));
+        wake(&mut state.driver);
+        Ok(self.endpoint.halves(id))
+    }
+}
+
+impl Endpoint<Client> {
+    /// Start a client endpoint with the qualified configuration.
+    pub fn client() -> Self {
+        Self::new(ClientConn::new(CONFIG))
+    }
+}
+
+impl Endpoint<Server> {
+    /// Start a server endpoint with the qualified configuration.
+    pub fn server() -> Self {
+        Self::new(ServerConn::new(CONFIG))
+    }
+
+    /// Wait for a request head and its read/write halves, or connection end.
+    pub async fn accept(&self) -> Option<(OwnedRequestHead, Rx<Server>, Tx<Server>)> {
+        poll_fn(|cx| {
+            let mut state = self.state.borrow_mut();
+            for slot in &mut state.slots {
+                if let Some(head) = slot.request.take() {
+                    let (tx, rx) = self.halves(slot.id);
+                    return Poll::Ready(Some((head, rx, tx)));
+                }
+            }
+            if state.ended || state.engine.is_done() {
+                return Poll::Ready(None);
+            }
+            watch(&mut state.acceptor, cx);
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Writable half of an HTTP/2 stream.
+pub struct Tx<R: Role> {
+    endpoint: Endpoint<R>,
+    id: StreamId,
+}
+
+impl<R: Role> BodyWrite for Tx<R> {
+    type Error = Error;
+
+    async fn write(&mut self, input: &[u8]) -> Result<usize, TransportError<Error>> {
+        poll_fn(|cx| {
+            let mut state = self.endpoint.state.borrow_mut();
+            state.slot(self.id)?.error()?;
+            if state.ended || state.slot(self.id)?.writer_canceled {
+                return Poll::Ready(Err(TransportError::Canceled));
+            }
+            let space = (MAX_OUTPUT as usize)
+                .saturating_sub(state.engine.output().len() + FRAME_HEADER_BYTES);
+            let count = if space == 0 {
+                0
+            } else {
+                state
+                    .engine
+                    .send_data(self.id, &input[..input.len().min(space)], false)
+                    .map_err(|err| TransportError::Io(err.into()))?
+            };
+            if count > 0 || input.is_empty() {
+                wake(&mut state.driver);
+                return Poll::Ready(Ok(count));
+            }
+            state.stats.write_stalls = state.stats.write_stalls.saturating_add(1);
+            watch(&mut state.slot(self.id)?.writer, cx);
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn finish(&mut self) -> Result<(), TransportError<Error>> {
+        let mut state = self.endpoint.state.borrow_mut();
+        state.slot(self.id)?.error()?;
+        if state.slot(self.id)?.writer_canceled {
+            return Err(TransportError::Canceled);
+        }
+        state
+            .engine
+            .send_data(self.id, &[], true)
+            .map_err(|err| TransportError::Io(err.into()))?;
+        state.slot(self.id)?.outbound_end = true;
+        wake(&mut state.driver);
+        Ok(())
+    }
+}
+
+impl ResponseTransport for Tx<Server> {
+    async fn start_response(
+        &mut self,
+        head: WireResponseHead<'_>,
+    ) -> Result<(), TransportError<Error>> {
+        let mut state = self.endpoint.state.borrow_mut();
+        state.slot(self.id)?.error()?;
+        let fields: Vec<_> = head
+            .headers()
+            .map(|field| (field.name, field.value))
+            .collect();
+        state
+            .engine
+            .send_headers(self.id, head.status, &fields, false)
+            .map_err(|err| TransportError::Io(err.into()))?;
+        wake(&mut state.driver);
+        Ok(())
+    }
+}
+
+impl<R: Role> ResetStream for Tx<R> {
+    fn reset(&mut self) {
+        let mut state = self.endpoint.state.borrow_mut();
+        // A peer can finish the response and then reset its request side.
+        // Leave that complete response available to the receiving half.
+        if !state.slot(self.id).is_ok_and(|slot| slot.writer_canceled) {
+            state.reset(self.id, ErrorCode::CANCEL);
+        }
+    }
+}
+
+impl<R: Role> Drop for Tx<R> {
+    fn drop(&mut self) {
+        self.endpoint.state.borrow_mut().release_half(self.id);
+    }
+}
+
+/// Readable half of an HTTP/2 stream.
+pub struct Rx<R: Role> {
+    endpoint: Endpoint<R>,
+    id: StreamId,
+}
+
+impl<R: Role> BodyRead for Rx<R> {
+    type Error = Error;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Error>> {
+        poll_fn(|cx| {
+            let mut state = self.endpoint.state.borrow_mut();
+            let slot = state.slot(self.id)?;
+            slot.error()?;
+            if slot.queued.len != 0 {
+                let count = slot.queued.read(output);
+                state.engine.release(self.id, count);
+                state.stats.read_copies = state.stats.read_copies.saturating_add(count);
+                wake(&mut state.driver);
+                return Poll::Ready(Ok(count));
+            }
+            if slot.inbound_end || output.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            watch(&mut slot.reader, cx);
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+impl ResponseBody for Rx<Client> {
+    async fn receive_head(&mut self, head: &mut ResponseHead<'_>) -> Result<(), CallError<Error>> {
+        let (status, fields) = poll_fn(|cx| {
+            let mut state = self.endpoint.state.borrow_mut();
+            let slot = state.slot(self.id)?;
+            slot.error()?;
+            if let Some(response) = slot.response.take() {
+                return Poll::Ready(Ok(response));
+            }
+            watch(&mut slot.reader, cx);
+            Poll::Pending
+        })
+        .await
+        .map_err(BodyError::Transport)?;
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, value)| Header::new(name, value))
+            .collect();
+        head.accept(status, &fields)?;
+        Ok(())
+    }
+}
+
+impl<R: Role> ResetStream for Rx<R> {
+    fn reset(&mut self) {
+        self.endpoint
+            .state
+            .borrow_mut()
+            .reset(self.id, ErrorCode::CANCEL);
+    }
+}
+
+impl<R: Role> Drop for Rx<R> {
+    fn drop(&mut self) {
+        self.endpoint.state.borrow_mut().release_half(self.id);
+    }
+}

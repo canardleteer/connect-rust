@@ -239,7 +239,7 @@ Select `Config::portable_bidirectional_feature("bidirectional")` or pass
 Forward that consumer feature to `connectrpc-portable/bidirectional`.
 The generator emits `EchoBidirectionalClient`, `EchoBidirectionalServer`,
 and an `EchoBidirectional` handler trait for a service named `Echo`.
-The HTTP/2 engine lives in the application adapter.
+The adapter owns HTTP framing and the application drives socket I/O.
 
 Open a generated method to get a `Sender` and a `Receiver`. Opening sends
 the request headers with the request body still open. Supply a send slice
@@ -271,6 +271,32 @@ can keep unrelated streams and a healthy connection in use.
 | Connection loss or partial body | The adapter reports an I/O or truncation error. The failed half is closed. A dead connection requires a new connection. |
 | Terminal envelope is missing, invalid, or followed by extra body bytes | The client receives `MissingEnd`, `EndStream`, or `AfterEnd` and resets that stream. |
 | Complete terminal response with a peer error | `next` returns the remote status and retains the leading and terminal metadata. The adapter may reuse the connection after stream cleanup. |
+
+### HTTP/2 bidirectional
+
+Add `connectrpc-portable-http2` alongside the portable runtime and select the
+generated bidirectional feature. The standalone Rust 1.100 crate uses
+`h2-net` 0.3.1 for cleartext HTTP/2 over caller-driven I/O. Binary protobuf
+and ProtoJSON use the same transport.
+
+Construct `connectrpc_portable_http2::Dial::new(authority)` and clone its
+`endpoint` for the socket driver. Give the dial to the generated streaming
+client. A server uses `Endpoint::server()` and polls `accept()` for the
+HTTP request head and its two stream halves. Prepare the request from the
+head and pass its halves to generated dispatch. Drive application and
+socket work on a single executor thread.
+
+Register the driver waker with `watch_driver`, feed bounded reads to `input`,
+and use `output` for nonblocking socket writes. Keep driving the socket while
+application readers or writers are pending. After `shutdown`, drain until
+`is_done`. On socket EOF or an I/O error, call `disconnected` to wake calls.
+The application owns socket setup, call deadlines, and message storage.
+
+Each connection has two stream slots, a 65,535-byte receive window per stream,
+a 131,070-byte receive window for the connection, and a 4,096-byte configured
+output limit. Receive credit is released when the application consumes DATA.
+A complete response can arrive before request half-close. Canceling a stream
+resets that stream and releases its storage so the other stream can progress.
 
 ### HTTP/1.1 half-duplex
 
@@ -335,5 +361,4 @@ cargo check --locked --manifest-path connectrpc-portable-http1/Cargo.toml --targ
 The pinned v1.0.5 cleartext HTTP/1.1 half-duplex profile passed 25 client and
 24 server cases. The companion runbook covers reproduction, TCP interoperability
 with the hosted service in both roles, Cortex-M33 execution and RISC-V linking.
-The cleartext HTTP/2 profile also exercises a reply arriving before request
-half-close.
+The cleartext HTTP/2 profile covers a reply arriving before request half-close.
