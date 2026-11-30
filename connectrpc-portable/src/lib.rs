@@ -15,6 +15,7 @@ mod limits;
 mod metadata;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod protocol;
+mod registry;
 mod scratch;
 mod status;
 #[cfg(feature = "streaming")]
@@ -31,6 +32,7 @@ pub use limits::Limits;
 pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use protocol::{IdempotencyLevel, StreamType};
+pub use registry::{RegistrationError, Registry};
 pub use scratch::{Scratch, ScratchError};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use status::DetailError;

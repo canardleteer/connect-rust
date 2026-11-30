@@ -84,6 +84,7 @@ pub(super) fn generate_file(
             client_name,
             server_name,
             service_name_const,
+            service_routes_const,
             payload_trait_name,
             ..
         } = idents;
@@ -92,6 +93,21 @@ pub(super) fn generate_file(
             .as_ref()
             .map(|feature| quote! { #[cfg(feature = #feature)] })
             .unwrap_or_default();
+        let routes = service.method.iter().filter_map(|method| {
+            let gate = if is_unary(method) {
+                unary_gate.clone()
+            } else {
+                let feature = if is_streaming(method) {
+                    batch.portable_streaming_feature.as_ref()?
+                } else {
+                    batch.portable_bidirectional_feature.as_ref()?
+                };
+                quote! { #[cfg(feature = #feature)] }
+            };
+            let name = method.name.as_deref().unwrap_or("");
+            let path = format!("/{full_name}/{name}");
+            Some(quote! { #gate #path, })
+        });
         let mut descriptors = TokenStream::new();
         let mut handlers = TokenStream::new();
         let mut calls = TokenStream::new();
@@ -204,6 +220,8 @@ pub(super) fn generate_file(
         output.extend(quote! {
             /// Fully qualified protobuf service name.
             pub const #service_name_const: &str = #full_name;
+            /// Case-sensitive procedure paths for the enabled bindings.
+            pub const #service_routes_const: &[&str] = &[#(#routes)*];
             #descriptors
 
             #unary_gate

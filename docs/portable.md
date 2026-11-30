@@ -56,6 +56,11 @@ protobuf option, with `Unknown` as the default. A descriptor created with
 `Method::new(path)` starts with no protobuf name or shape. The generated
 call methods use HTTP POST.
 
+Each generated service also exposes a `_ROUTES` table for its enabled
+bindings. Register a table with a service key in `Registry`, then look up
+the request's exact path to select a generated server. A conflict returns
+the duplicate path and preserves the previous registrations.
+
 ## Drive an exchange
 
 The generated client wraps `unary::Client::new(adapter, limits)`.

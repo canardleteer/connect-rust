@@ -1626,6 +1626,7 @@ struct ServiceIdents {
     bidirectional_client_name: Ident,
     bidirectional_server_name: Ident,
     service_name_const: Ident,
+    service_routes_const: Ident,
 }
 
 impl ServiceIdents {
@@ -1655,6 +1656,10 @@ impl ServiceIdents {
             bidirectional_server_name: format_ident!("{}BidirectionalServer", service_upper),
             service_name_const: format_ident!(
                 "{}_SERVICE_NAME",
+                service_name.to_snake_case().to_uppercase()
+            ),
+            service_routes_const: format_ident!(
+                "{}_ROUTES",
                 service_name.to_snake_case().to_uppercase()
             ),
         }
@@ -1762,12 +1767,15 @@ fn check_module_collisions(
     // Producers are rendered for the message up front, with their kind
     // and file, so the user can find both sides without guessing whether
     // `pkg.XGet.Foo` is a service or a method.
-    let service_items = types.chain([&idents.service_name_const]).map(|ident| {
-        (
-            ident.to_string(),
-            format!("service {full_service_name} in {file_name}"),
-        )
-    });
+    let service_items = types
+        .chain([&idents.service_name_const])
+        .chain((profile == Profile::Portable).then_some(&idents.service_routes_const))
+        .map(|ident| {
+            (
+                ident.to_string(),
+                format!("service {full_service_name} in {file_name}"),
+            )
+        });
     let method_items = service
         .method
         .iter()
