@@ -71,6 +71,88 @@ pub async fn accept_unary<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
     let request = unary::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
     let (mut input, _) = server.bodies();
     let reply = dispatch(request, &mut input).await?;
+    send_unary(&mut server, reply).await?;
+    Ok(server)
+}
+
+#[cfg(feature = "unary")]
+/// Accept a unary POST or an explicit cacheable GET. Decode the bounded GET
+/// query into `decoded` before dispatch. Generated dispatch enforces the
+/// method's `NO_SIDE_EFFECTS` declaration.
+///
+/// # Errors
+///
+/// Returns HTTP framing or I/O failures, or a local response encoding error.
+pub async fn accept_unary_with_get<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &Limits,
+    bounds: unary::GetLimits,
+    decoded: &mut [u8],
+    dispatch: impl AsyncFnOnce(
+        Result<unary::Request<'_>, unary::RequestError>,
+        &mut UnaryBody<'_, 'io, R>,
+    ) -> Result<unary::WireResponse<'reply>, unary::ResponseError>,
+) -> Result<Server<'io, R, W>, UnaryError<R::Error>> {
+    let (http, mut server) = receive_request(read, write, scratch).await?;
+    let fields: Vec<_> = request_fields(&http).collect();
+    let reply = if http.method == edge_http::Method::Get {
+        let empty = matches!(
+            framing(fields.iter().copied(), BodyType::ContentLen(0))?,
+            BodyType::ContentLen(0)
+        );
+        let prepared = if empty {
+            server.eof.set(true);
+            unary::Request::prepare_get(http.path, &fields, limits, bounds, decoded)
+        } else {
+            Err(unary::GetError::Body.into())
+        };
+        let (request, bytes) = match prepared {
+            Ok((request, bytes)) => (Ok(request), bytes),
+            Err(error) => (Err(error), &[][..]),
+        };
+        dispatch(request, &mut UnaryBody::Get(bytes)).await?
+    } else {
+        let request = unary::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+        let (input, _) = server.bodies();
+        dispatch(request, &mut UnaryBody::Post(input)).await?
+    };
+    send_unary(&mut server, reply).await?;
+    Ok(server)
+}
+
+#[cfg(feature = "unary")]
+/// The request message source supplied by [`accept_unary_with_get`].
+pub enum UnaryBody<'a, 'io, R> {
+    /// Read a bare unary POST from the connection.
+    Post(RequestBody<'a, 'io, R>),
+    /// The already decoded bytes of a GET query message.
+    Get(&'a [u8]),
+}
+
+#[cfg(feature = "unary")]
+impl<R: Read> BodyRead for UnaryBody<'_, '_, R> {
+    type Error = Error<R::Error>;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Self::Error>> {
+        match self {
+            Self::Post(body) => body.read(output).await,
+            Self::Get(bytes) => {
+                let count = output.len().min(bytes.len());
+                output[..count].copy_from_slice(&bytes[..count]);
+                *bytes = &bytes[count..];
+                Ok(count)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "unary")]
+async fn send_unary<R: Read, W: Write<Error = R::Error>>(
+    server: &mut Server<'_, R, W>,
+    reply: unary::WireResponse<'_>,
+) -> Result<(), Error<R::Error>> {
     let writer = server.output.as_raw_writer();
     async {
         response_head(
@@ -84,8 +166,7 @@ pub async fn accept_unary<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
         writer.flush().await
     }
     .await
-    .map_err(Error::Io)?;
-    Ok(server)
+    .map_err(Error::Io)
 }
 
 fn request_fields<'a>(http: &'a RequestHeaders<'_, FIELDS>) -> impl Iterator<Item = Header<'a>> {

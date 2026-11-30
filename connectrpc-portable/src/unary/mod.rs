@@ -1,6 +1,7 @@
-//! Transport-neutral unary Connect POSTs.
+//! Transport-neutral unary Connect calls, with explicit cacheable GET support.
 
 mod client;
+mod get;
 mod server;
 
 #[cfg(feature = "json")]
@@ -9,8 +10,10 @@ pub use crate::{
     codec::{Codec, Decoded},
     protocol::{CallOptions, Method, ProtocolError, Response},
 };
+pub use client::GetTransport;
 pub use client::{
     CallError, Client, ClientBuffers, ClientTransport, RemoteError, Reply, ResponseReceiver,
     WireRequest,
 };
+pub use get::{GetError, GetLimits};
 pub use server::{Payload, Request, RequestError, ResponseError, WireResponse};

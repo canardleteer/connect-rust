@@ -1,6 +1,6 @@
 # Portable Connect RPC
 
-`connectrpc-portable` provides Connect POST clients and servers for
+`connectrpc-portable` provides Connect clients and servers for
 Rust 1.100 targets with `core` and `alloc`. It uses identity encoding and
 supports binary protobuf and optional message ProtoJSON. The HTTP adapter
 supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
@@ -13,8 +13,9 @@ server-streaming and client-streaming clients and servers.
 `streaming`. A build without RPC features exposes binary codecs, scratch
 storage, limits, and status types. The `json` feature adds ProtoJSON message support.
 Connect status bodies and terminal responses use JSON in all profiles.
-The portable HTTP profile uses POST and identity encoding. GET,
-TLS setup, gRPC, and gRPC-Web are outside the portable API.
+The portable HTTP profile uses identity encoding. HTTP/1.1 adapters can opt
+into cacheable GET for side-effect-free unary methods. The caller supplies
+the socket and any TLS setup.
 
 ## Generate bindings
 
@@ -52,8 +53,8 @@ Generated `_SPEC` constants expose `path()` for the case-sensitive HTTP route,
 `full_name()` for the protobuf name (for example, `example.v1.Echo.Ping`),
 and `stream_type()` for the RPC shape. `idempotency_level()` reports the
 protobuf option, with `Unknown` as the default. A descriptor created with
-`Method::new(path)` starts with no protobuf name or shape. The runtime uses
-HTTP POST for all portable calls.
+`Method::new(path)` starts with no protobuf name or shape. The generated
+call methods use HTTP POST.
 
 ## Drive an exchange
 
@@ -272,19 +273,20 @@ can keep unrelated streams and a healthy connection in use.
 | Terminal envelope is missing, invalid, or followed by extra body bytes | The client receives `MissingEnd`, `EndStream`, or `AfterEnd` and resets that stream. |
 | Complete terminal response with a peer error | `next` returns the remote status and retains the leading and terminal metadata. The adapter may reuse the connection after stream cleanup. |
 
-### HTTP/2 bidirectional
+### HTTP/2
 
-Add `connectrpc-portable-http2` alongside the portable runtime and select the
-generated bidirectional feature. The standalone Rust 1.100 crate uses
-`h2-net` 0.3.1 for cleartext HTTP/2 over caller-driven I/O. Binary protobuf
-and ProtoJSON use the same transport.
+Add `connectrpc-portable-http2` alongside the portable runtime. The standalone
+Rust 1.100 crate uses `h2-net` 0.3.1 for cleartext HTTP/2 over caller-driven
+I/O. Binary protobuf and ProtoJSON use the same transport. Enable the
+adapter's `unary` feature for bare-message calls.
 
 Construct `connectrpc_portable_http2::Dial::new(authority)` and clone its
-`endpoint` for the socket driver. Give the dial to the generated streaming
-client. A server uses `Endpoint::server()` and polls `accept()` for the
-HTTP request head and its two stream halves. Prepare the request from the
-head and pass its halves to generated dispatch. Drive application and
-socket work on a single executor thread.
+`endpoint` for the socket driver. Give the dial to the generated client.
+On the server, use `accept_unary()` and its dispatch callback for unary
+calls, or pass the exchange from `accept_streaming()` to generated server-
+or client-streaming dispatch. For bidirectional calls, `accept()` supplies
+the HTTP request head and two independent stream halves. Drive application
+and socket work on a single executor thread.
 
 Register the driver waker with `watch_driver`, feed bounded reads to `input`,
 and use `output` for nonblocking socket writes. Keep driving the socket while
@@ -305,6 +307,13 @@ as the transport in the generated unary client. Supply connected read and
 write halves, an authority, header scratch, and a `Timer`. The adapter sends
 a fixed-length POST and applies the same absolute deadline to its request
 and response I/O. Both binary protobuf and ProtoJSON use the same transport.
+
+Use `unary::Client::call_get` with a generated unary descriptor whose
+idempotency level is `NO_SIDE_EFFECTS`. Supply `GetLimits` to bound the request
+target and decoded message. On the server, `accept_unary_with_get` accepts both
+HTTP methods and uses caller-provided scratch for the query message. Use
+Buffa's `MapRepr::BTreeMap` for map fields that affect the cache key. Set
+`cache-control`, `etag`, or other cache metadata in the handler's response.
 
 On the server, call `accept_unary` with the socket halves, header scratch,
 limits, and an async dispatch callback. The callback receives the prepared

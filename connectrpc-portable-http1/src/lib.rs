@@ -24,7 +24,7 @@ pub use client::{Client, Receive, Send};
 pub use edge_http::io::Error;
 pub use server::{RequestBody, ResponseBody, Server, accept};
 #[cfg(feature = "unary")]
-pub use server::{UnaryError, accept_unary};
+pub use server::{UnaryBody, UnaryError, accept_unary, accept_unary_with_get};
 
 const FIELDS: usize = 64;
 const MAX_CHUNK: usize = 16 * 1024;

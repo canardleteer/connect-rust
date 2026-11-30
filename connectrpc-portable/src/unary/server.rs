@@ -5,7 +5,7 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 
 #[cfg(feature = "json")]
 use super::JsonError;
-use super::{Codec, Decoded, Method, ProtocolError, Response};
+use super::{Codec, Decoded, GetError, GetLimits, Method, ProtocolError, Response, get};
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, Status, Timeout, binary,
     metadata::{reserved, validate_custom},
@@ -43,6 +43,7 @@ pub struct Request<'a> {
     limits: &'a Limits,
     timeout: Option<Timeout>,
     codec: Codec,
+    is_get: bool,
 }
 
 impl<'a> Request<'a> {
@@ -61,11 +62,47 @@ impl<'a> Request<'a> {
         if method != "POST" {
             return Err(RequestError::Method);
         }
+        Self::prepare_fields(path, headers, limits, false, || {
+            Codec::from_content_type(header(headers, "content-type")?)
+        })
+    }
+
+    /// Prepare a cacheable GET and decode its query message into caller storage.
+    ///
+    /// Use [`Self::decode`] or generated dispatch to enforce the procedure's
+    /// idempotency declaration after routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error for malformed query data, unsupported codecs,
+    /// invalid metadata, an elapsed deadline, or an exceeded limit.
+    pub fn prepare_get<'body>(
+        target: &'a str,
+        headers: &'a [Header<'a>],
+        limits: &'a Limits,
+        mut bounds: GetLimits,
+        scratch: &'body mut [u8],
+    ) -> Result<(Self, &'body [u8]), RequestError> {
+        bounds.max_message_bytes = bounds.max_message_bytes.min(limits.max_request_bytes);
+        let (path, codec, body) = get::decode_target(target, scratch, bounds)?;
+        Ok((
+            Self::prepare_fields(path, headers, limits, true, || Ok(codec))?,
+            body,
+        ))
+    }
+
+    fn prepare_fields(
+        path: &'a str,
+        headers: &'a [Header<'a>],
+        limits: &'a Limits,
+        is_get: bool,
+        codec: impl FnOnce() -> Result<Codec, ProtocolError>,
+    ) -> Result<Self, RequestError> {
         check_path(path)?;
         limits
             .check_headers(headers.iter().copied())
             .map_err(ProtocolError::from)?;
-        let codec = Codec::from_content_type(header(headers, "content-type")?)?;
+        let codec = codec()?;
         check_encoding(headers, "content-encoding")?;
         let timeout = request_timeout(headers)?;
         if timeout.is_some_and(|duration| duration.duration().is_zero()) {
@@ -84,6 +121,7 @@ impl<'a> Request<'a> {
             limits,
             timeout,
             codec,
+            is_get,
         })
     }
 
@@ -105,6 +143,11 @@ impl<'a> Request<'a> {
     /// Codec negotiated for the request and the successful response.
     pub const fn codec(&self) -> Codec {
         self.codec
+    }
+
+    /// Whether the request payload came from a Connect GET query.
+    pub const fn is_get(&self) -> bool {
+        self.is_get
     }
 
     /// Iterate over the request's custom metadata.
@@ -139,6 +182,9 @@ impl<'a> Request<'a> {
         _method: &Method<M, Out>,
         body: &'body [u8],
     ) -> Result<Decoded<'body, M>, RequestError> {
+        if self.is_get && !_method.allows_get() {
+            return Err(GetError::Ineligible.into());
+        }
         if body.len() > self.limits.max_request_bytes {
             return Err(RequestError::BodyLimit);
         }
@@ -288,6 +334,9 @@ pub enum RequestError {
     /// The adapter received an unsupported HTTP verb.
     #[error("unary Connect requires POST")]
     Method,
+    /// A Connect GET request was rejected.
+    #[error(transparent)]
+    Get(#[from] GetError),
     /// A request header or the path was invalid.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -321,7 +370,8 @@ impl RequestError {
         output: &'a mut [u8],
     ) -> Result<WireResponse<'a>, ResponseError> {
         let (code, http) = match self {
-            Self::Method => (None, 405),
+            Self::Method | Self::Get(GetError::Ineligible) => (None, 405),
+            Self::Get(GetError::TargetLimit { .. }) => (None, 414),
             Self::Protocol(ProtocolError::ContentType) => (None, 415),
             Self::Procedure => (Some(Code::Unimplemented), 404),
             Self::Protocol(ProtocolError::Encoding) => (Some(Code::Unimplemented), 501),
@@ -338,7 +388,9 @@ impl RequestError {
                 | DecodeError::ElementMemoryLimitExceeded
                 | DecodeError::UnknownFieldLimitExceeded,
             ) => (Some(Code::ResourceExhausted), 429),
-            Self::Protocol(_) | Self::Decode(_) => (Some(Code::InvalidArgument), 400),
+            Self::Protocol(_) | Self::Decode(_) | Self::Get(_) => {
+                (Some(Code::InvalidArgument), 400)
+            }
         };
         let response = if let Some(code) = code {
             let mut status = Status::new(code);
@@ -350,7 +402,7 @@ impl RequestError {
                 body: &[],
                 media: None,
                 metadata: Metadata::default(),
-                allow_post: matches!(self, Self::Method),
+                allow_post: matches!(self, Self::Method | Self::Get(GetError::Ineligible)),
             }
         };
         limits.check_headers(response.headers())?;

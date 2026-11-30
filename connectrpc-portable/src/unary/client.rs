@@ -4,7 +4,7 @@ use buffa::{HasMessageView, Message, SizeCache};
 
 #[cfg(feature = "json")]
 use super::JsonError;
-use super::{CallOptions, Codec, Decoded, Method, ProtocolError};
+use super::{CallOptions, Codec, Decoded, GetError, GetLimits, Method, ProtocolError, get};
 use crate::{
     Code, Header, Limits, MetadataError, ReplyMetadata, Status, Timeout, binary,
     metadata::{reserved, strip_prefix, validate_custom},
@@ -22,7 +22,7 @@ pub struct ClientBuffers<'a, 'receive> {
     pub size_cache: &'a mut SizeCache,
 }
 
-/// An encoded HTTP POST for the adapter to send.
+/// An encoded unary HTTP request for the adapter to send.
 pub struct WireRequest<'a> {
     /// Request target relative to the adapter's authority.
     pub path: &'a str,
@@ -33,22 +33,51 @@ pub struct WireRequest<'a> {
     codec: Codec,
     timeout_text: Option<&'a str>,
     metadata: &'a [Header<'a>],
+    is_get: bool,
 }
 
 impl WireRequest<'_> {
     /// All Connect headers, including identity encoding negotiation.
     pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
         [
-            Header::new("content-type", self.codec.content_type().as_bytes()),
-            Header::new("accept-encoding", b"identity"),
-            Header::new("connect-protocol-version", b"1"),
+            (!self.is_get)
+                .then(|| Header::new("content-type", self.codec.content_type().as_bytes())),
+            Some(Header::new("accept-encoding", b"identity")),
+            (!self.is_get).then_some(Header::new("connect-protocol-version", b"1")),
         ]
         .into_iter()
+        .flatten()
         .chain(
             self.timeout_text
                 .map(|value| Header::new("connect-timeout-ms", value.as_bytes())),
         )
         .chain(self.metadata.iter().copied())
+    }
+}
+
+impl<'a> WireRequest<'a> {
+    fn prepare(
+        path: &'a str,
+        options: CallOptions<'a>,
+        timeout_text: Option<&'a str>,
+        limits: &Limits,
+        is_get: bool,
+    ) -> Result<Self, ProtocolError> {
+        check_path(path)?;
+        let request = Self {
+            path,
+            body: &[],
+            timeout: options.timeout,
+            codec: options.codec,
+            timeout_text,
+            metadata: options.headers,
+            is_get,
+        };
+        limits.check_headers(request.headers())?;
+        for field in options.headers {
+            validate_custom(*field)?;
+        }
+        Ok(request)
     }
 }
 
@@ -70,10 +99,24 @@ pub trait ClientTransport {
     ) -> Result<(), CallError<Self::Error>>;
 }
 
+/// A unary transport that supports explicit cacheable Connect GET calls.
+#[allow(async_fn_in_trait)]
+pub trait GetTransport: ClientTransport {
+    /// Send the query target as a GET with an empty HTTP body.
+    async fn exchange_get(
+        &mut self,
+        request: WireRequest<'_>,
+        response: &mut ResponseReceiver<'_, '_>,
+    ) -> Result<(), CallError<Self::Error>>;
+}
+
 /// An unsuccessful unary call.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CallError<E> {
+    /// The procedure or query target could not be used for GET.
+    #[error(transparent)]
+    Get(#[from] GetError),
     /// Invalid request or response protocol data.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -147,48 +190,101 @@ impl<T: ClientTransport> Client<T> {
         options: CallOptions<'_>,
         buffers: ClientBuffers<'_, 'receive>,
     ) -> Result<Reply<'receive, Out>, CallError<T::Error>> {
-        check_path(method.path())?;
         let timeout_text = options.timeout.map(|value| value.to_string());
-        let mut request = WireRequest {
-            path: method.path(),
-            body: &[],
-            timeout: options.timeout,
-            codec: options.codec,
-            timeout_text: timeout_text.as_deref(),
-            metadata: options.headers,
-        };
-        self.limits
-            .check_headers(request.headers())
-            .map_err(ProtocolError::from)?;
-        for field in options.headers {
-            validate_custom(*field).map_err(ProtocolError::from)?;
-        }
-        let written = match options.codec {
-            Codec::Proto => binary::encode(
-                message,
-                buffers.send,
-                self.limits.max_request_bytes,
-                buffers.size_cache,
-            )?,
-            #[cfg(feature = "json")]
-            Codec::Json => method
-                .json_request
-                .as_ref()
-                .ok_or(JsonError::Unavailable)?
-                .encode(message, buffers.send, self.limits.max_request_bytes)?,
-        };
+        let mut request = WireRequest::prepare(
+            method.path(),
+            options,
+            timeout_text.as_deref(),
+            &self.limits,
+            false,
+        )?;
+        let written = encode_message(
+            method,
+            message,
+            options.codec,
+            self.limits.max_request_bytes,
+            buffers.send,
+            buffers.size_cache,
+        )?;
         request.body = &buffers.send[..written];
 
-        let mut response = ResponseReceiver {
-            limits: &self.limits,
-            output: buffers.receive,
-            codec: options.codec,
-            head: None,
-            length: None,
-        };
+        let mut response = ResponseReceiver::new(&self.limits, buffers.receive, options.codec);
         self.transport.exchange(request, &mut response).await?;
         response.complete(method)
     }
+}
+
+impl<T: GetTransport> Client<T> {
+    /// Call a unary `NO_SIDE_EFFECTS` procedure using a cacheable GET.
+    ///
+    /// The message's encoder must be deterministic for equivalent inputs.
+    /// For Buffa map fields, select its ordered map configuration when
+    /// generating the message types.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an ineligible procedure, oversized message or request target,
+    /// or invalid metadata before invoking the transport. Otherwise returns
+    /// the normal unary transport, codec, or remote error.
+    pub async fn call_get<'receive, In: Message, Out: HasMessageView>(
+        &mut self,
+        method: &Method<In, Out>,
+        message: &In,
+        options: CallOptions<'_>,
+        buffers: ClientBuffers<'_, 'receive>,
+        bounds: GetLimits,
+    ) -> Result<Reply<'receive, Out>, CallError<T::Error>> {
+        if !method.allows_get() {
+            return Err(GetError::Ineligible.into());
+        }
+        let timeout_text = options.timeout.map(|value| value.to_string());
+        let mut request = WireRequest::prepare(
+            method.path(),
+            options,
+            timeout_text.as_deref(),
+            &self.limits,
+            true,
+        )?;
+        let max_body = self.limits.max_request_bytes.min(bounds.max_message_bytes);
+        let size = encode_message(
+            method,
+            message,
+            options.codec,
+            max_body,
+            buffers.send,
+            buffers.size_cache,
+        )?;
+        let target = get::encode_target(
+            method.path(),
+            options.codec,
+            &buffers.send[..size],
+            bounds.max_target_bytes,
+        )?;
+        request.path = &target;
+
+        let mut response = ResponseReceiver::new(&self.limits, buffers.receive, options.codec);
+        self.transport.exchange_get(request, &mut response).await?;
+        response.complete(method)
+    }
+}
+
+fn encode_message<In: Message, Out, E>(
+    _method: &Method<In, Out>,
+    message: &In,
+    codec: Codec,
+    limit: usize,
+    output: &mut [u8],
+    cache: &mut SizeCache,
+) -> Result<usize, CallError<E>> {
+    Ok(match codec {
+        Codec::Proto => binary::encode(message, output, limit, cache)?,
+        #[cfg(feature = "json")]
+        Codec::Json => _method
+            .json_request
+            .as_ref()
+            .ok_or(JsonError::Unavailable)?
+            .encode(message, output, limit)?,
+    })
 }
 
 struct ReplyHead {
@@ -206,7 +302,16 @@ pub struct ResponseReceiver<'limits, 'receive> {
     length: Option<usize>,
 }
 
-impl ResponseReceiver<'_, '_> {
+impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
+    fn new(limits: &'limits Limits, output: &'receive mut [u8], codec: Codec) -> Self {
+        Self {
+            limits,
+            output,
+            codec,
+            head: None,
+            length: None,
+        }
+    }
     /// Accept the final HTTP response status and headers.
     ///
     /// # Errors

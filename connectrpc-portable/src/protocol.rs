@@ -130,9 +130,16 @@ impl<Request, Response> Method<Request, Response> {
         self
     }
 
-    /// The declared idempotency level. Portable calls use HTTP POST.
+    /// The declared idempotency level.
     pub const fn idempotency_level(&self) -> IdempotencyLevel {
         self.idempotency_level
+    }
+
+    /// Whether this descriptor explicitly declares a unary call with no side effects.
+    #[cfg(feature = "unary")]
+    pub const fn allows_get(&self) -> bool {
+        matches!(self.stream_type, Some(StreamType::Unary))
+            && matches!(self.idempotency_level, IdempotencyLevel::NoSideEffects)
     }
 }
 

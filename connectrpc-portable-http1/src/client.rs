@@ -97,6 +97,7 @@ impl<'a, R, W, T> Client<'a, R, W, T> {
 impl<R: Read, W: Write<Error = R::Error>, T: Timer> Client<'_, R, W, T> {
     async fn start<'a, 'head>(
         &'a self,
+        method: &[u8],
         path: &str,
         timeout: Option<Timeout>,
         headers: impl Iterator<Item = Header<'head>>,
@@ -124,7 +125,8 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> Client<'_, R, W, T> {
         let end = self.timer.deadline(timeout);
         self.timer
             .until(end, async {
-                write.write_all(b"POST ").await?;
+                write.write_all(method).await?;
+                write.write_all(b" ").await?;
                 write.write_all(path.as_bytes()).await?;
                 write.write_all(b" HTTP/1.1\r\n").await?;
                 fields(
@@ -177,7 +179,13 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTranspo
         request: UploadRequest<'_>,
     ) -> Result<(Self::Send<'a>, Self::Receive<'a>), CallError<Self::Error>> {
         Ok(self
-            .start(request.path(), request.timeout(), request.headers(), None)
+            .start(
+                b"POST",
+                request.path(),
+                request.timeout(),
+                request.headers(),
+                None,
+            )
             .await?)
     }
 }
@@ -198,6 +206,7 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientTransport
     ) -> Result<Self::Body<'a>, CallError<Self::Error>> {
         let (mut send, mut receive) = self
             .start(
+                b"POST",
                 request.path,
                 request.timeout,
                 request.headers(),
@@ -226,7 +235,13 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientStreamTrans
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Self::Error>> {
         let (mut send, mut receive) = self
-            .start(request.path(), request.timeout(), request.headers(), None)
+            .start(
+                b"POST",
+                request.path(),
+                request.timeout(),
+                request.headers(),
+                None,
+            )
             .await?;
         {
             // Keep the in-progress head reader if the source finishes first.
@@ -268,8 +283,32 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> unary::ClientTransport for C
         request: unary::WireRequest<'_>,
         response: &mut unary::ResponseReceiver<'_, '_>,
     ) -> Result<(), unary::CallError<Self::Error>> {
+        self.exchange_unary(b"POST", request, response).await
+    }
+}
+
+#[cfg(feature = "unary")]
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> unary::GetTransport for Client<'_, R, W, T> {
+    async fn exchange_get(
+        &mut self,
+        request: unary::WireRequest<'_>,
+        response: &mut unary::ResponseReceiver<'_, '_>,
+    ) -> Result<(), unary::CallError<Self::Error>> {
+        self.exchange_unary(b"GET", request, response).await
+    }
+}
+
+#[cfg(feature = "unary")]
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> Client<'_, R, W, T> {
+    async fn exchange_unary(
+        &self,
+        method: &[u8],
+        request: unary::WireRequest<'_>,
+        response: &mut unary::ResponseReceiver<'_, '_>,
+    ) -> Result<(), unary::CallError<Error<R::Error>>> {
         let (mut send, mut receive) = self
             .start(
+                method,
                 request.path,
                 request.timeout,
                 request.headers(),
