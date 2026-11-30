@@ -103,6 +103,31 @@ impl<'a> Request<'a> {
         self.limits
     }
 
+    /// Apply a head-only interceptor before reading the body.
+    ///
+    /// A rejection is sent immediately and returns `false`. Dispatch the
+    /// request only when this returns `true`.
+    ///
+    /// # Errors
+    /// Returns a local header budget or transport failure.
+    pub async fn intercept_head<W: ResponseTransport>(
+        &self,
+        transport: &mut W,
+        intercept: impl FnOnce(&Self) -> Result<(), Status>,
+    ) -> Result<bool, CallError<W::Error>> {
+        let Err(status) = intercept(self) else {
+            return Ok(true);
+        };
+        send_rejection(
+            transport,
+            status.code.http_status(),
+            Some(&status),
+            self.limits,
+        )
+        .await?;
+        Ok(false)
+    }
+
     /// Read and dispatch one server-streaming request in the adapter's task.
     ///
     /// Each response is written and flushed when its handler sends it. The
@@ -499,26 +524,35 @@ impl RequestError {
             }
             Self::Protocol(_) => (400, Some(Code::InvalidArgument)),
         };
-        let body = code
-            .and_then(|code| serde_json::to_vec(&Status::new(code)).ok())
-            .filter(|body| body.len() <= limits.max_error_bytes)
-            .unwrap_or_default();
-        let metadata = Metadata::default();
-        let head = ResponseHead {
-            status,
-            media: (!body.is_empty()).then_some(JSON),
-            metadata: &metadata,
-            request_complete: false,
-        };
-        limits
-            .check_headers(head.headers())
-            .map_err(ProtocolError::from)?;
-        transport
-            .start_response(head)
-            .await
-            .map_err(BodyError::Transport)?;
-        Ok(write_body(transport, &body).await?)
+        send_rejection(transport, status, code.map(Status::new).as_ref(), limits).await
     }
+}
+
+async fn send_rejection<T: ResponseTransport>(
+    transport: &mut T,
+    http_status: u16,
+    status: Option<&Status>,
+    limits: &Limits,
+) -> Result<(), CallError<T::Error>> {
+    let body = status
+        .and_then(|status| serde_json::to_vec(status).ok())
+        .filter(|body| body.len() <= limits.max_error_bytes)
+        .unwrap_or_default();
+    let metadata = Metadata::default();
+    let head = ResponseHead {
+        status: http_status,
+        media: (!body.is_empty()).then_some(JSON),
+        metadata: &metadata,
+        request_complete: false,
+    };
+    limits
+        .check_headers(head.headers())
+        .map_err(ProtocolError::from)?;
+    transport
+        .start_response(head)
+        .await
+        .map_err(BodyError::Transport)?;
+    Ok(write_body(transport, &body).await?)
 }
 
 /// HTTP response head for the adapter to send.

@@ -172,6 +172,32 @@ impl<'a> Request<'a> {
             .filter(|field| !reserved(field.name))
     }
 
+    /// Apply a head-only interceptor before reading the body.
+    ///
+    /// Send the returned response on rejection. Read and dispatch the request
+    /// only when this returns `None`.
+    ///
+    /// # Errors
+    /// Returns a local header budget failure when preparing the rejection.
+    pub fn intercept_head<'out>(
+        &self,
+        intercept: impl FnOnce(&Self) -> Result<(), Status>,
+        output: &'out mut [u8],
+    ) -> Result<Option<WireResponse<'out>>, ResponseError> {
+        let Err(status) = intercept(self) else {
+            return Ok(None);
+        };
+        let response = WireResponse::error(
+            status.code.http_status(),
+            &status,
+            self.limits,
+            output,
+            Metadata::default(),
+        );
+        self.limits.check_headers(response.headers())?;
+        Ok(Some(response))
+    }
+
     /// Read one request body into contiguous caller storage.
     ///
     /// # Errors
