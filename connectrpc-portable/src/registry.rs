@@ -1,4 +1,6 @@
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
+
+use crate::Limits;
 
 /// Two registrations claim the same exact procedure path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -10,7 +12,12 @@ pub struct RegistrationError {
 
 /// A registry of generated procedure routes and application-selected service keys.
 pub struct Registry<K> {
-    paths: BTreeMap<&'static str, K>,
+    paths: BTreeMap<&'static str, Route<K>>,
+}
+
+struct Route<K> {
+    key: K,
+    limits: Option<Box<Limits>>,
 }
 
 impl<K> Registry<K> {
@@ -23,7 +30,26 @@ impl<K> Registry<K> {
 
     /// Look up a complete, case-sensitive procedure path.
     pub fn get(&self, path: &str) -> Option<&K> {
-        self.paths.get(path)
+        self.paths.get(path).map(|route| &route.key)
+    }
+
+    /// Read the override for an exact procedure path, if configured.
+    pub fn limits(&self, path: &str) -> Option<&Limits> {
+        self.paths
+            .get(path)
+            .and_then(|route| route.limits.as_deref())
+    }
+
+    /// Set or replace the limits for a registered procedure.
+    ///
+    /// Returns false if the path is unregistered.
+    #[must_use]
+    pub fn set_limits(&mut self, path: &str, limits: Limits) -> bool {
+        let Some(route) = self.paths.get_mut(path) else {
+            return false;
+        };
+        route.limits = Some(Box::new(limits));
+        true
     }
 
     /// Register each route in one generated service table under the same key.
@@ -38,7 +64,17 @@ impl<K> Registry<K> {
     {
         let mut additions = BTreeMap::new();
         for &path in paths {
-            if self.paths.contains_key(path) || additions.insert(path, key.clone()).is_some() {
+            if self.paths.contains_key(path)
+                || additions
+                    .insert(
+                        path,
+                        Route {
+                            key: key.clone(),
+                            limits: None,
+                        },
+                    )
+                    .is_some()
+            {
                 return Err(RegistrationError { path });
             }
         }

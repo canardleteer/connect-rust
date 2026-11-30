@@ -40,6 +40,11 @@ pub struct StreamingExchange {
 }
 
 impl StreamingExchange {
+    /// The incoming request target, available before request preparation.
+    pub fn target(&self) -> &str {
+        self.head.view().target()
+    }
+
     /// Validate this exchange's request head for generated dispatch.
     ///
     /// # Errors

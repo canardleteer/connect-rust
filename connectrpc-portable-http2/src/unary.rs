@@ -48,6 +48,11 @@ pub struct UnaryExchange {
 }
 
 impl UnaryExchange {
+    /// The incoming request target, available before request preparation.
+    pub fn target(&self) -> &str {
+        self.head.view().target()
+    }
+
     /// Lend the prepared request and its bare body to generated dispatch, then send its reply.
     ///
     /// The callback may respond to a preparation error without consuming the
