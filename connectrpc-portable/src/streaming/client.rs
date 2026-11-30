@@ -129,6 +129,38 @@ impl<'a> ResponseHead<'a> {
         }
     }
 
+    /// Bounds for the HTTP response fields checked by the adapter.
+    pub const fn limits(&self) -> &'a Limits {
+        self.limits
+    }
+
+    /// Supply a binary response head from an adapter that handles HTTP trailers.
+    ///
+    /// The adapter validates the wire media type, encoding, and header bounds
+    /// before passing the response's application metadata.
+    ///
+    /// # Errors
+    /// Returns an error when the head is already set or expects ProtoJSON.
+    pub fn accept_with_http_trailers(
+        &mut self,
+        status: u16,
+        headers: Metadata,
+    ) -> Result<(), ProtocolError> {
+        if self.received.is_some() {
+            return Err(ProtocolError::ResponseState);
+        }
+        if self.expected_codec != Codec::Proto {
+            return Err(ProtocolError::UnexpectedCodec);
+        }
+        self.limits.check_headers(headers.iter())?;
+        self.received = Some(ReceivedHead {
+            status,
+            json_error: false,
+            headers,
+        });
+        Ok(())
+    }
+
     pub(super) fn into_stream<M, R>(
         self,
         codec: MessageCodec<'a, M>,
@@ -246,7 +278,17 @@ pub struct ServerStream<'a, M, R> {
     state: State,
 }
 
-impl<M, R> ServerStream<'_, M, R> {
+impl<'a, M, R> ServerStream<'a, M, R> {
+    #[cfg(feature = "bidirectional")]
+    pub(super) fn expect_http_trailers(&mut self) {
+        self.reader.message_flags_only = true;
+    }
+
+    #[cfg(feature = "bidirectional")]
+    pub(super) const fn limits(&self) -> &'a Limits {
+        self.limits
+    }
+
     /// Leading metadata from the HTTP response.
     pub const fn headers(&self) -> &Metadata {
         &self.head.headers
@@ -343,7 +385,7 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
         self.record_end(end)
     }
 
-    fn record_end(&mut self, end: EndStream) -> Result<(), CallError<R::Error>> {
+    pub(super) fn record_end(&mut self, end: EndStream) -> Result<(), CallError<R::Error>> {
         self.trailers = Some(end.metadata);
         if let Some(status) = end.error {
             return Err(CallError::Remote {

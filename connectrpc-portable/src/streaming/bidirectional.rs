@@ -10,7 +10,7 @@ use core::mem;
 use buffa::{HasMessageView, Message, SizeCache};
 
 use super::{
-    CallError, CallOptions, Client, Decoded, Direction, EnvelopeError, EnvelopeWriter,
+    CallError, CallOptions, Client, Decoded, Direction, EndStream, EnvelopeError, EnvelopeWriter,
     MessageCodec, Method, ResponseHead, ServerStream, UploadRequest, WireRequest,
 };
 use crate::{
@@ -33,6 +33,19 @@ pub trait ResetStream {
 /// The HTTP response half of a bidirectional call.
 #[allow(async_fn_in_trait)]
 pub trait ResponseBody: BodyRead + ResetStream {
+    /// Whether the terminal status follows the DATA as HTTP trailers.
+    fn uses_http_trailers(&self) -> bool {
+        false
+    }
+
+    /// Retrieve the terminal status and metadata after reading DATA to EOF.
+    async fn receive_http_trailers(
+        &mut self,
+        _limits: &Limits,
+    ) -> Result<EndStream, CallError<Self::Error>> {
+        Err(EnvelopeError::MissingEnd.into())
+    }
+
     /// Wait for the final response headers. The request half can make
     /// progress while this future is pending.
     async fn receive_head(
@@ -234,7 +247,12 @@ impl<M, R: ResponseBody> Receiver<'_, M, R> {
             unreachable!()
         };
         body.get().receive_head(&mut head).await?;
-        self.state = Incoming::Body(head.into_stream(codec, body)?);
+        let http_trailers = body.get().uses_http_trailers();
+        let mut stream = head.into_stream(codec, body)?;
+        if http_trailers {
+            stream.expect_http_trailers();
+        }
+        self.state = Incoming::Body(stream);
         Ok(())
     }
 }
@@ -264,7 +282,18 @@ impl<M: HasMessageView, R: ResponseBody> Receiver<'_, M, R> {
             _ => unreachable!(),
         };
 
-        let result = stream.next(receive).await;
+        let mut result = stream.next(receive).await;
+        if matches!(result, Err(CallError::Envelope(EnvelopeError::MissingEnd)))
+            && stream.body_mut().get().uses_http_trailers()
+        {
+            let limits = stream.limits();
+            let end = stream
+                .body_mut()
+                .get()
+                .receive_http_trailers(limits)
+                .await?;
+            result = stream.record_end(end).map(|()| None);
+        }
         match &result {
             Ok(Some(_)) => self.state = Incoming::Body(stream),
             Ok(None) | Err(CallError::Remote { .. }) => {

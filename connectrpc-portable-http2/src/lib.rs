@@ -14,6 +14,7 @@
 //! receive credit as the application reads a body and resets individual streams
 //! when their generated calls are canceled.
 //! Enable the `unary` feature for bare-body unary Connect calls.
+//! Enable `grpc` to use native protobuf gRPC for bidirectional calls.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -43,9 +44,13 @@ use h2_net::{
 };
 use http_net::OwnedRequestHead;
 
+#[cfg(feature = "grpc")]
+mod grpc;
 mod streaming;
 #[cfg(feature = "unary")]
 mod unary;
+#[cfg(feature = "grpc")]
+pub use grpc::{GrpcDial, GrpcError, GrpcExchange, GrpcRx, GrpcTx};
 pub use streaming::StreamingExchange;
 #[cfg(feature = "unary")]
 pub use unary::{UnaryError, UnaryExchange};
@@ -100,6 +105,10 @@ pub struct Stats {
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Invalid native gRPC headers or terminal status.
+    #[cfg(feature = "grpc")]
+    #[error(transparent)]
+    Grpc(#[from] GrpcError),
     /// The engine could not send a frame.
     #[error(transparent)]
     Engine(#[from] SendError),
@@ -129,6 +138,17 @@ fn header_views(fields: &Fields) -> Vec<Header<'_>> {
     fields
         .iter()
         .map(|(name, value)| Header::new(name, value))
+        .collect()
+}
+
+fn copy_headers(fields: &h2_net::hpack::HeaderList) -> Fields {
+    fields
+        .iter()
+        .filter(|field| !field.name.starts_with(b":"))
+        .map(|field| {
+            let name = core::str::from_utf8(field.name).expect("HTTP/2 field name");
+            (name.into(), field.value.to_vec())
+        })
         .collect()
 }
 
@@ -209,6 +229,8 @@ struct Slot {
     id: StreamId,
     request: Option<OwnedRequestHead>,
     response: Option<(u16, Fields)>,
+    #[cfg(feature = "grpc")]
+    grpc: Option<grpc::InboundTrailers>,
     queued: Queue,
     inbound_end: bool,
     outbound_end: bool,
@@ -225,6 +247,8 @@ impl Slot {
             id,
             request: None,
             response: None,
+            #[cfg(feature = "grpc")]
+            grpc: None,
             queued: Queue::default(),
             inbound_end: false,
             outbound_end: false,
@@ -250,6 +274,10 @@ impl Slot {
         self.queued = Queue::default();
         self.request = None;
         self.response = None;
+        #[cfg(feature = "grpc")]
+        {
+            self.grpc = None;
+        }
         wake(&mut self.reader);
         wake(&mut self.writer);
     }
@@ -353,16 +381,11 @@ impl<R: Role> State<R> {
                         .iter_mut()
                         .find(|slot| slot.id == stream && slot.error.is_none())
                     {
-                        let fields = fields
-                            .iter()
-                            .filter(|field| !field.name.starts_with(b":"))
-                            .map(|field| {
-                                let name =
-                                    core::str::from_utf8(field.name).expect("HTTP/2 field name");
-                                (name.into(), field.value.to_vec())
-                            })
-                            .collect();
-                        slot.response = Some((status, fields));
+                        slot.response = Some((status, copy_headers(fields)));
+                        #[cfg(feature = "grpc")]
+                        if let Some(grpc) = &mut slot.grpc {
+                            grpc.head_ended = end_stream;
+                        }
                         slot.inbound_end = end_stream;
                         wake(&mut slot.reader);
                     }
@@ -385,8 +408,18 @@ impl<R: Role> State<R> {
                         self.stats.peak_queued = self.stats.peak_queued.max(queued);
                     }
                 }
-                Event::Trailers { stream, .. } => {
-                    if let Ok(slot) = self.slot(stream) {
+                Event::Trailers {
+                    stream,
+                    fields: _fields,
+                } => {
+                    if let Some(slot) = slots
+                        .iter_mut()
+                        .find(|slot| slot.id == stream && slot.error.is_none())
+                    {
+                        #[cfg(feature = "grpc")]
+                        if let Some(grpc) = &mut slot.grpc {
+                            grpc.fields = Some(copy_headers(_fields));
+                        }
                         slot.inbound_end = true;
                         wake(&mut slot.reader);
                     }
@@ -598,8 +631,19 @@ impl Dial {
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
+        self.endpoint.open_stream(&self.authority, path, fields)
+    }
+}
+
+impl Endpoint<Client> {
+    fn open_stream<'a>(
+        &self,
+        authority: &str,
+        path: &str,
+        fields: impl Iterator<Item = Header<'a>>,
+    ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
-        let mut state = self.endpoint.state.borrow_mut();
+        let mut state = self.state.borrow_mut();
         if state.ended || state.slots.len() == STREAMS {
             return Err(TransportError::Io(Error::Capacity));
         }
@@ -609,7 +653,7 @@ impl Dial {
                 &RequestParts {
                     method: "POST",
                     scheme: Scheme::Http,
-                    authority: &self.authority,
+                    authority,
                     path,
                     fields: &fields,
                 },
@@ -618,7 +662,7 @@ impl Dial {
             .map_err(|error| TransportError::Io(error.into()))?;
         state.slots.push(Slot::new(id));
         wake(&mut state.driver);
-        Ok(self.endpoint.halves(id))
+        Ok(self.halves(id))
     }
 }
 

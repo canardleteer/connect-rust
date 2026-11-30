@@ -47,6 +47,7 @@ dependencies = [
  "connectrpc-portable",
  "h2-net",
  "http-net",
+ "percent-encoding",
  "thiserror",
 ]
 
@@ -106,6 +107,12 @@ name = "parse-net"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2024fb9d49ee36e280e0684fed2016bb3046ac6729a858f3896286c8c7c2415"
+
+[[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "proc-macro2"

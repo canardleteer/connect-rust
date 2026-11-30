@@ -22,6 +22,7 @@ pub struct Request<'a> {
     timeout: Option<Timeout>,
     limits: &'a Limits,
     context: Option<&'a RequestContext<'a>>,
+    message_flags_only: bool,
 }
 
 /// Typed middleware around generated streaming handlers.
@@ -118,6 +119,39 @@ impl<'a> Request<'a> {
             timeout,
             limits,
             context: None,
+            message_flags_only: false,
+        })
+    }
+
+    /// Prepare a binary RPC using an adapter that carries status in HTTP trailers.
+    ///
+    /// The adapter validates the wire media type, encoding, and all header fields
+    /// before passing the application's metadata and parsed timeout here.
+    ///
+    /// # Errors
+    /// Returns an invalid method or path, or a metadata budget violation.
+    pub fn prepare_with_http_trailers(
+        method: &str,
+        path: &str,
+        headers: Metadata,
+        timeout: Option<Timeout>,
+        limits: &'a Limits,
+    ) -> Result<Self, RequestError> {
+        if method != "POST" {
+            return Err(RequestError::Method);
+        }
+        check_path(path)?;
+        limits
+            .check_headers(headers.iter())
+            .map_err(ProtocolError::from)?;
+        Ok(Self {
+            path: path.into(),
+            headers,
+            codec: Codec::Proto,
+            timeout,
+            limits,
+            context: None,
+            message_flags_only: true,
         })
     }
 
@@ -406,7 +440,8 @@ impl<'a> Request<'a> {
             limits: self.limits,
             codec,
             receive,
-            framing: EnvelopeReader::new(Direction::Request),
+            framing: EnvelopeReader::new(Direction::Request)
+                .with_message_flags_only(self.message_flags_only),
             state: State::Open,
         }
     }
@@ -437,7 +472,8 @@ impl<'a> Request<'a> {
         reader: &mut R,
         storage: &'body mut [u8],
     ) -> Result<Decoded<'body, In>, CallError<R::Error>> {
-        let mut envelope = EnvelopeReader::new(Direction::Request);
+        let mut envelope = EnvelopeReader::new(Direction::Request)
+            .with_message_flags_only(self.message_flags_only);
         let Some(Frame::Message(payload)) = envelope.next(reader, storage, self.limits).await?
         else {
             return Err(CallError::RequestCount);
@@ -592,6 +628,17 @@ async fn send_rejection<T: ResponseTransport>(
     status: Option<&Status>,
     limits: &Limits,
 ) -> Result<(), CallError<T::Error>> {
+    if transport.uses_http_trailers() {
+        let end = EndStream {
+            error: Some(
+                status
+                    .cloned()
+                    .unwrap_or_else(|| Status::new(Code::from_http_status(http_status))),
+            ),
+            ..EndStream::default()
+        };
+        return transport.finish_http_trailers(&end, limits).await;
+    }
     let body = status
         .and_then(|status| serde_json::to_vec(status).ok())
         .filter(|body| body.len() <= limits.max_error_bytes)
@@ -602,6 +649,7 @@ async fn send_rejection<T: ResponseTransport>(
         media: (!body.is_empty()).then_some(JSON),
         metadata: &metadata,
         request_complete: false,
+        limits,
     };
     limits
         .check_headers(head.headers())
@@ -621,9 +669,15 @@ pub struct ResponseHead<'a> {
     pub request_complete: bool,
     media: Option<&'static str>,
     metadata: &'a Metadata,
+    limits: &'a Limits,
 }
 
 impl ResponseHead<'_> {
+    /// Header bounds for adapters that translate this head to another wire format.
+    pub const fn limits(&self) -> &Limits {
+        self.limits
+    }
+
     /// All Connect and custom headers for this response.
     pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
         self.media
@@ -656,6 +710,23 @@ pub trait ServerTransport: BodyRead + BodyWrite<Error = <Self as BodyRead>::Erro
 /// Sends a streaming HTTP response independently of the request body.
 #[allow(async_fn_in_trait)]
 pub trait ResponseTransport: BodyWrite {
+    /// Whether the adapter carries the terminal status in HTTP trailers.
+    ///
+    /// The adapter also validates the wire header bounds when starting the response.
+    fn uses_http_trailers(&self) -> bool {
+        false
+    }
+
+    /// Send the terminal status and metadata as HTTP trailers. If the response
+    /// has not started, the adapter can send one terminal header block.
+    async fn finish_http_trailers(
+        &mut self,
+        _end: &EndStream,
+        _limits: &Limits,
+    ) -> Result<(), CallError<Self::Error>> {
+        Err(EnvelopeError::Direction.into())
+    }
+
     /// Check whether the transport permits a message or a successful terminal.
     /// Half-duplex adapters can require request EOF while permitting an early
     /// terminal error. Full-duplex transports permit messages immediately.
@@ -713,10 +784,13 @@ impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
             media: Some(self.codec.codec.stream_content_type()),
             metadata,
             request_complete: self.request_complete,
+            limits: self.limits,
         };
-        self.limits
-            .check_headers(head.headers())
-            .map_err(ProtocolError::from)?;
+        if !self.transport.uses_http_trailers() {
+            self.limits
+                .check_headers(head.headers())
+                .map_err(ProtocolError::from)?;
+        }
         self.head = HeadState::Interrupted;
         self.transport
             .start_response(head)
@@ -761,6 +835,12 @@ impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
             self.transport
                 .check_response_ready()
                 .map_err(BodyError::Transport)?;
+        }
+        if self.transport.uses_http_trailers() {
+            if matches!(self.head, HeadState::Interrupted) {
+                return Err(ProtocolError::ResponseState.into());
+            }
+            return self.transport.finish_http_trailers(end, self.limits).await;
         }
         self.ensure_started().await?;
         Ok(self

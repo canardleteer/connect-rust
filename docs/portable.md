@@ -311,6 +311,22 @@ output limit. Receive credit is released when the application consumes DATA.
 A complete response can arrive before request half-close. Canceling a stream
 resets that stream and releases its storage so the other stream can progress.
 
+### Native gRPC over HTTP/2
+
+Enable the HTTP/2 adapter's `grpc` feature for generated bidirectional calls
+using uncompressed protobuf over cleartext HTTP/2. Use `GrpcDial::new(authority)`
+as the generated client's transport and drive its endpoint as above. On the
+server, call `accept_grpc()`, prepare the exchange with `request(&limits)`, and
+pass `into_bodies()` to the generated bidirectional dispatcher.
+
+The server's `ResponseWriter::start` sends leading metadata. Return an
+`EndStream` to send status and terminal metadata in HTTP/2 trailers. The
+adapter can also finish an error in the initial headers while the request
+body is still open. The caller reads the final status through `next` and
+terminal metadata through `trailers`. To carry encoded rich status details,
+append the serialized `google.rpc.Status` as binary metadata under
+`grpc-status-details-bin` on the terminal error.
+
 ### HTTP/1.1 unary
 
 Enable the adapter's `unary` feature and use `connectrpc_portable_http1::Client`

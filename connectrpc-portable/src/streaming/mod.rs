@@ -186,6 +186,9 @@ pub enum EnvelopeError<E> {
     /// The peer marked an envelope as compressed.
     #[error("compressed Connect envelopes require a negotiated compression codec")]
     Compression,
+    /// A message on a trailer-terminated stream has nonzero reserved flags.
+    #[error("invalid message flags on a trailer-terminated stream")]
+    MessageFlags,
     /// The HTTP body ended in the middle of an envelope.
     #[error("incomplete Connect envelope")]
     Truncated,
@@ -227,6 +230,7 @@ enum State {
 pub struct EnvelopeReader {
     direction: Direction,
     state: State,
+    message_flags_only: bool,
 }
 
 impl EnvelopeReader {
@@ -235,7 +239,13 @@ impl EnvelopeReader {
         Self {
             direction,
             state: State::Open,
+            message_flags_only: false,
         }
+    }
+
+    fn with_message_flags_only(mut self, enabled: bool) -> Self {
+        self.message_flags_only = enabled;
+        self
     }
 
     /// Read the next message or terminal response.
@@ -293,6 +303,9 @@ impl EnvelopeReader {
         let [flags, a, b, c, d] = header;
         if flags & COMPRESSED != 0 {
             return Err(EnvelopeError::Compression);
+        }
+        if self.message_flags_only && flags != 0 {
+            return Err(EnvelopeError::MessageFlags);
         }
         let terminal = flags & END_STREAM != 0;
         if terminal_only && !terminal {
