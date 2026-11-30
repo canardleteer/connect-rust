@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
+    pin::pin,
     task::{Poll, Waker},
 };
 
@@ -209,6 +210,55 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientTransport
     }
 }
 
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientStreamTransport
+    for Client<'_, R, W, T>
+{
+    type Error = Error<R::Error>;
+    type Body<'a>
+        = Receive<'a, R, W, T>
+    where
+        Self: 'a;
+
+    async fn upload<'a>(
+        &'a mut self,
+        request: UploadRequest<'_>,
+        source: &mut impl streaming::RequestBody<Self::Error>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Self::Error>> {
+        let (mut send, mut receive) = self
+            .start(request.path(), request.timeout(), request.headers(), None)
+            .await?;
+        {
+            // Keep the in-progress head reader if the source finishes first.
+            let mut response = pin!(bidirectional::ResponseBody::receive_head(
+                &mut receive,
+                head
+            ));
+            match select(response.as_mut(), source.send(&mut send)).await {
+                Either::First(result) => result?,
+                Either::Second(Ok(())) => response.await?,
+                // The peer can finish and close the socket while a write is pending.
+                Either::Second(Err(error)) if upload_write_failed(&error) => {
+                    response.await.or(Err(error))?;
+                }
+                Either::Second(Err(error)) => return Err(error),
+            }
+        }
+        Ok(receive)
+    }
+}
+
+fn upload_write_failed<E>(error: &CallError<E>) -> bool {
+    let body = match error {
+        CallError::Body(body) | CallError::Envelope(streaming::EnvelopeError::Body(body)) => body,
+        _ => return false,
+    };
+    matches!(
+        body,
+        BodyError::Transport(TransportError::Io(_) | TransportError::Truncated)
+    )
+}
+
 #[cfg(feature = "unary")]
 impl<R: Read, W: Write<Error = R::Error>, T: Timer> unary::ClientTransport for Client<'_, R, W, T> {
     type Error = Error<R::Error>;
@@ -337,6 +387,7 @@ pub struct Receive<'a, R, W, T: Timer> {
 impl<R, W, T: Timer> Drop for Receive<'_, R, W, T> {
     fn drop(&mut self) {
         self.rx.stop();
+        self.tx.stop();
         self.writer.take();
     }
 }
@@ -419,5 +470,14 @@ impl<R: Read, W, T: Timer> bidirectional::ResponseBody for Receive<'_, R, W, T> 
     ) -> Result<(), CallError<Self::Error>> {
         self.read_head(|status, fields| head.accept(status, fields))
             .await
+    }
+}
+
+impl<R: Read, W, T: Timer> streaming::UploadResponse for Receive<'_, R, W, T> {
+    async fn complete(
+        self,
+        _request: streaming::RequestCompletion,
+    ) -> Result<streaming::ConnectionDisposition, TransportError<Self::Error>> {
+        Ok(streaming::ConnectionDisposition::Retired)
     }
 }

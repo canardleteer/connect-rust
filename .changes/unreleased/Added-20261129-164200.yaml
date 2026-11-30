@@ -1,0 +1,5 @@
+kind: Added
+body: |-
+    Stream uploads with `connectrpc-portable-http1`, including early
+    peer completion during a blocked request write.
+time: 2026-11-29T16:42:00.000000000+00:00

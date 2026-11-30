@@ -82,6 +82,106 @@ fn chunk(body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn upload_keeps_the_final_response_when_a_request_write_fails() {
+    use connectrpc_portable::streaming::{RequestCompletion, RequestSource, UploadBuffers};
+    use core::{future::poll_fn, task::Poll};
+    use embedded_io_async::ErrorKind;
+
+    struct Once(Option<StringValue>);
+
+    impl RequestSource<StringValue> for Once {
+        async fn next(&mut self) -> Result<Option<StringValue>, Status> {
+            Ok(self.0.take())
+        }
+    }
+
+    struct Pipe {
+        head_flushed: bool,
+        failed: Rc<Cell<bool>>,
+    }
+
+    impl ErrorType for Pipe {
+        type Error = ErrorKind;
+    }
+
+    impl Write for Pipe {
+        async fn write(&mut self, input: &[u8]) -> Result<usize, ErrorKind> {
+            if self.head_flushed {
+                self.failed.set(true);
+                Err(ErrorKind::BrokenPipe)
+            } else {
+                Ok(input.len())
+            }
+        }
+
+        async fn flush(&mut self) -> Result<(), ErrorKind> {
+            self.head_flushed = true;
+            Ok(())
+        }
+    }
+
+    struct Peer<'a>(&'a [u8], Rc<Cell<bool>>);
+
+    impl ErrorType for Peer<'_> {
+        type Error = ErrorKind;
+    }
+
+    impl Read for Peer<'_> {
+        async fn read(&mut self, output: &mut [u8]) -> Result<usize, ErrorKind> {
+            poll_fn(|_| {
+                if self.1.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            Ok(self.0.read(output).await.unwrap())
+        }
+    }
+
+    block_on(async {
+        let failed = Rc::new(Cell::new(false));
+        let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"code\":\"permission_denied\"}";
+        let mut head = [0; 512];
+        let mut client = Rpc::new(
+            Client::new(
+                "host",
+                Peer(reply, failed.clone()),
+                Pipe {
+                    head_flushed: false,
+                    failed: failed.clone(),
+                },
+                &mut head,
+                Clock,
+            ),
+            Limits::default(),
+        );
+        let mut receive = [0; 64];
+        let result = client
+            .client_stream(
+                &METHOD,
+                Once(Some(StringValue {
+                    value: "x".into(),
+                    ..Default::default()
+                })),
+                CallOptions::default(),
+                UploadBuffers {
+                    send: &mut [0; 64],
+                    receive: &mut receive,
+                    size_cache: &mut SizeCache::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(failed.get());
+        assert_eq!(result.message.err().unwrap().code, Code::PermissionDenied);
+        assert_eq!(result.request, RequestCompletion::PeerFinished);
+        assert_eq!(result.connection, ConnectionDisposition::Retired);
+    });
+}
+
+#[test]
 fn server_streaming_uses_one_fixed_length_request_envelope() {
     block_on(async {
         let response = [HEAD, &chunk(MSG), &chunk(END), b"0\r\n\r\n"].concat();

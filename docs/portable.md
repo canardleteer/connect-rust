@@ -333,6 +333,23 @@ as `&mut exchange`. The adapter flushes each response envelope as the
 handler produces it. Apply the server's deadlines and retire the exchange
 with the same cleanup used for unary calls.
 
+### HTTP/1.1 client streaming
+
+Use the one-shot HTTP/1.1 client as the transport in a generated
+client-streaming client and supply a request source. The adapter writes
+chunked request envelopes while reading the response head. When a final
+response arrives before HTTP request EOF, it stops polling the source and
+reads the response. The result reports `PeerFinished` for early completion
+or `HalfClosed` if the source completed the request. The connection is
+retired in either case.
+
+On the server, call `accept` and pass `&mut exchange` to generated
+client-streaming dispatch. The handler can send its single success reply
+or error before reading the entire upload. Apply the caller's deadline and
+use `retire` to half-close and drain a bounded amount of unread data.
+The bidirectional path below reads through request EOF before its first
+response message.
+
 ### HTTP/1.1 half-duplex
 
 Add `connectrpc-portable-http1` alongside the portable runtime and select the
