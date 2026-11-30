@@ -331,6 +331,7 @@ fn generate_streaming(
     let mut calls = TokenStream::new();
     let mut uploads = TokenStream::new();
     let mut dispatch = TokenStream::new();
+    let mut intercepted_dispatch = TokenStream::new();
     for method in service.method.iter().filter(|method| is_streaming(method)) {
         let name = method.name.as_deref().unwrap_or("");
         let method_ident = make_field_ident(&name.to_snake_case());
@@ -383,6 +384,16 @@ fn generate_streaming(
                     },
                 ).await,
             });
+            intercepted_dispatch.extend(quote! {
+                #path => request.handle_client_stream(
+                    &#descriptor, transport, buffers,
+                    async |requests| {
+                        interceptor.client_stream(request, requests, async |request, requests| {
+                            #trait_name::#method_ident(&self.0, request, requests).await
+                        }).await
+                    },
+                ).await,
+            });
             continue;
         }
         handlers.extend(quote! {
@@ -420,6 +431,16 @@ fn generate_streaming(
                 },
             ).await,
         });
+        intercepted_dispatch.extend(quote! {
+            #path => request.handle(
+                &#descriptor, transport, buffers,
+                async |message, response| {
+                    interceptor.server_stream(request, message, response, async |request, message, response| {
+                        #trait_name::#method_ident(&self.0, request, message, response).await
+                    }).await
+                },
+            ).await,
+        });
     }
     if descriptors.is_empty() {
         return Ok(TokenStream::new());
@@ -454,6 +475,23 @@ fn generate_streaming(
             ) -> ::core::result::Result<(), #stream::CallError<<__Transport as #body_read>::Error>> {
                 match request.path() {
                     #dispatch
+                    _ => #stream::RequestError::Procedure.respond(transport, request.limits()).await,
+                }
+            }
+
+            /// Dispatch a streaming call through typed middleware.
+            /// When middleware returns a local failure, its public status is sent first.
+            /// # Errors
+            /// Returns a local middleware, codec, protocol, storage, or transport failure.
+            pub async fn dispatch_with_interceptor<__Transport: #stream::ServerTransport>(
+                &self,
+                request: &#stream::Request<'_>,
+                transport: &mut __Transport,
+                buffers: #stream::ServerBuffers<'_, '_>,
+                interceptor: &impl #stream::Interceptor,
+            ) -> ::core::result::Result<(), #stream::CallError<<__Transport as #body_read>::Error>> {
+                match request.path() {
+                    #intercepted_dispatch
                     _ => #stream::RequestError::Procedure.respond(transport, request.limits()).await,
                 }
             }
@@ -500,6 +538,7 @@ fn generate_bidirectional(
     let mut handlers = TokenStream::new();
     let mut calls = TokenStream::new();
     let mut dispatch = TokenStream::new();
+    let mut intercepted_dispatch = TokenStream::new();
     for method in service
         .method
         .iter()
@@ -554,6 +593,16 @@ fn generate_bidirectional(
                 },
             ).await,
         });
+        intercepted_dispatch.extend(quote! {
+            #path => request.handle_bidirectional(
+                &#descriptor, bodies, buffers,
+                async |requests, responses| {
+                    interceptor.bidirectional(request, requests, responses, async |request, requests, responses| {
+                        #trait_name::#method_ident(&self.0, request, requests, responses).await
+                    }).await
+                },
+            ).await,
+        });
     }
     if descriptors.is_empty() {
         return Ok(TokenStream::new());
@@ -592,6 +641,27 @@ fn generate_bidirectional(
             {
                 match request.path() {
                     #dispatch
+                    _ => #stream::RequestError::Procedure.respond(bodies.1, request.limits()).await,
+                }
+            }
+
+            /// Dispatch a bidirectional call through typed middleware.
+            /// When middleware returns a local failure, its public status is sent first.
+            /// # Errors
+            /// Returns a local middleware, codec, protocol, storage, or transport failure.
+            pub async fn dispatch_with_interceptor<__Reader, __Writer>(
+                &self,
+                request: &#stream::Request<'_>,
+                bodies: (&mut __Reader, &mut __Writer),
+                buffers: #stream::ServerBuffers<'_, '_>,
+                interceptor: &impl #stream::Interceptor,
+            ) -> ::core::result::Result<(), #stream::CallError<__Reader::Error>>
+            where
+                __Reader: #body_read,
+                __Writer: #stream::ResponseTransport<Error = __Reader::Error>,
+            {
+                match request.path() {
+                    #intercepted_dispatch
                     _ => #stream::RequestError::Procedure.respond(bodies.1, request.limits()).await,
                 }
             }

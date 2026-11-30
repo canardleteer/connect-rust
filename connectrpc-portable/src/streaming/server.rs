@@ -24,6 +24,61 @@ pub struct Request<'a> {
     context: Option<&'a RequestContext<'a>>,
 }
 
+/// Typed middleware around generated streaming handlers.
+///
+/// Override the procedures the middleware handles. The defaults forward the
+/// original readers and writers so calls retain their streaming behavior.
+#[allow(async_fn_in_trait)]
+pub trait Interceptor {
+    /// Intercept a server-streaming call.
+    async fn server_stream<'body, In: HasMessageView, Out: Message, T: ServerTransport>(
+        &self,
+        request: &Request<'_>,
+        message: Decoded<'body, In>,
+        responses: &mut ResponseWriter<'_, Out, T>,
+        next: impl AsyncFnOnce(
+            &Request<'_>,
+            Decoded<'body, In>,
+            &mut ResponseWriter<'_, Out, T>,
+        ) -> Result<EndStream, CallError<<T as BodyRead>::Error>>,
+    ) -> Result<EndStream, CallError<<T as BodyRead>::Error>> {
+        next(request, message, responses).await
+    }
+
+    /// Intercept a client-streaming call.
+    async fn client_stream<In: HasMessageView, Out: Message, T: ServerTransport>(
+        &self,
+        request: &Request<'_>,
+        requests: &mut RequestStream<'_, In, T>,
+        next: impl AsyncFnOnce(
+            &Request<'_>,
+            &mut RequestStream<'_, In, T>,
+        ) -> Result<Response<Out>, CallError<<T as BodyRead>::Error>>,
+    ) -> Result<Response<Out>, CallError<<T as BodyRead>::Error>> {
+        next(request, requests).await
+    }
+
+    /// Intercept a bidirectional call.
+    #[cfg(feature = "bidirectional")]
+    async fn bidirectional<In: HasMessageView, Out: Message, R, W>(
+        &self,
+        request: &Request<'_>,
+        requests: &mut RequestStream<'_, In, R>,
+        responses: &mut ResponseWriter<'_, Out, W>,
+        next: impl AsyncFnOnce(
+            &Request<'_>,
+            &mut RequestStream<'_, In, R>,
+            &mut ResponseWriter<'_, Out, W>,
+        ) -> Result<EndStream, CallError<R::Error>>,
+    ) -> Result<EndStream, CallError<R::Error>>
+    where
+        R: BodyRead,
+        W: ResponseTransport<Error = R::Error>,
+    {
+        next(request, requests, responses).await
+    }
+}
+
 impl<'a> Request<'a> {
     /// Validate a streaming request head and retain its application metadata.
     ///
@@ -173,25 +228,25 @@ impl<'a> Request<'a> {
             method.response_codec(self.codec),
             input.as_ref().is_some_and(Result::is_ok),
         );
-        let end = match input {
-            None => EndStream {
+        let result = match input {
+            None => Ok(EndStream {
                 error: Some(Status::new(Code::DeadlineExceeded)),
                 ..EndStream::default()
-            },
-            Some(Ok(message)) => handler(message, &mut response).await?,
+            }),
+            Some(Ok(message)) => handler(message, &mut response).await,
             Some(Err(error)) => {
                 let Some(code) = request_failure_code(&error) else {
                     return Err(error);
                 };
                 let mut status = Status::new(code);
                 status.message = Some(error.to_string());
-                EndStream {
+                Ok(EndStream {
                     error: Some(status),
                     ..EndStream::default()
-                }
+                })
             }
         };
-        response.finish(&end).await
+        response.finish_handler(result).await
     }
 
     /// Dispatch a client-streaming request and send its single final response.
@@ -232,8 +287,18 @@ impl<'a> Request<'a> {
             };
             (result, inbound.is_half_closed())
         };
+        let mut writer = self.responder(
+            transport,
+            buffers.send,
+            buffers.size_cache,
+            method.response_codec(self.codec),
+            request_complete,
+        );
         let response = match result {
             Ok(response) => response,
+            Err(error @ CallError::Middleware(_)) => {
+                return writer.finish_handler(Err(error)).await;
+            }
             Err(error) => {
                 let Some(code) = request_failure_code(&error) else {
                     return Err(error);
@@ -243,13 +308,6 @@ impl<'a> Request<'a> {
                 Response::error(status)
             }
         };
-        let mut writer = self.responder(
-            transport,
-            buffers.send,
-            buffers.size_cache,
-            method.response_codec(self.codec),
-            request_complete,
-        );
         writer.start(&response.metadata.headers).await?;
         let error = match response.message {
             Ok(message) => {
@@ -311,30 +369,30 @@ impl<'a> Request<'a> {
             method.response_codec(self.codec),
             false,
         );
-        let end = if self.timeout.is_some_and(|time| time.duration().is_zero()) {
-            EndStream {
+        let result = if self.timeout.is_some_and(|time| time.duration().is_zero()) {
+            Ok(EndStream {
                 error: Some(Status::new(Code::DeadlineExceeded)),
                 ..EndStream::default()
-            }
+            })
         } else {
             match handler(&mut requests, &mut response).await {
-                Ok(end) => end,
+                Err(error @ CallError::Middleware(_)) => Err(error),
                 Err(error) if requests.state == State::Interrupted => {
                     let Some(code) = bidirectional_request_failure(&error) else {
                         return Err(error);
                     };
                     let mut status = Status::new(code);
                     status.message = Some(error.to_string());
-                    EndStream {
+                    Ok(EndStream {
                         error: Some(status),
                         ..EndStream::default()
-                    }
+                    })
                 }
-                Err(error) => return Err(error),
+                result => result,
             }
         };
         response.request_complete = requests.is_half_closed();
-        response.finish(&end).await
+        response.finish_handler(result).await
     }
 
     fn request_stream<'io, M, R>(
@@ -709,5 +767,23 @@ impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
             .writer
             .finish_response(self.transport, end, self.send, self.limits)
             .await?)
+    }
+
+    async fn finish_handler(
+        self,
+        result: Result<EndStream, CallError<T::Error>>,
+    ) -> Result<(), CallError<T::Error>> {
+        match result {
+            Ok(end) => self.finish(&end).await,
+            Err(CallError::Middleware(error)) => {
+                self.finish(&EndStream {
+                    error: Some(error.status().clone()),
+                    ..EndStream::default()
+                })
+                .await?;
+                Err(CallError::Middleware(error))
+            }
+            Err(error) => Err(error),
+        }
     }
 }

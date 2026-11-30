@@ -19,6 +19,7 @@ pub use crate::{
 };
 pub use client::{Client, ClientTransport, ResponseHead, ServerStream, WireRequest};
 pub use end_stream::{EndStream, EndStreamError};
+pub use server::Interceptor;
 pub use server::{
     Request, RequestError, RequestStream, ResponseHead as WireResponseHead, ResponseTransport,
     ResponseWriter, ServerBuffers, ServerTransport,
@@ -44,6 +45,10 @@ const END_STREAM: u8 = 0x02;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CallError<E> {
+    /// Middleware stopped the call. A server reports its status to the peer
+    /// before returning this error to the adapter.
+    #[error("{0}")]
+    Middleware(#[from] crate::MiddlewareError),
     /// A Connect request or response head is invalid.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
