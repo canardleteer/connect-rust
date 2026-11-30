@@ -5,8 +5,9 @@ use alloc::vec::Vec;
 use connectrpc_portable::{
     Header, Limits,
     streaming::{
-        CallError, ClientTransport, EnvelopeError, Request, RequestError, ResponseHead,
-        ResponseTransport, ServerTransport, WireRequest, WireResponseHead,
+        CallError, ClientStreamTransport, ClientTransport, ConnectionDisposition, EnvelopeError,
+        Request, RequestBody, RequestCompletion, RequestError, ResponseHead, ResponseTransport,
+        ServerTransport, UploadRequest, UploadResponse, WireRequest, WireResponseHead,
         bidirectional::ResponseBody,
     },
     transport::{BodyError, BodyRead, BodyWrite, TransportError},
@@ -105,6 +106,47 @@ impl ClientTransport for Dial {
     }
 }
 
+impl ClientStreamTransport for Dial {
+    type Error = Error;
+    type Body<'a> = Rx<Client>;
+
+    async fn upload<'a>(
+        &'a mut self,
+        request: UploadRequest<'_>,
+        source: &mut impl RequestBody<Error>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Error>> {
+        let (mut send, mut receive) = self
+            .open_stream(request.path(), request.headers())
+            .map_err(BodyError::Transport)?;
+        exchange_head(
+            source.send(&mut send),
+            receive.receive_head(head),
+            stream_write_failed,
+        )
+        .await?;
+        Ok(receive)
+    }
+}
+
+impl UploadResponse for Rx<Client> {
+    async fn complete(
+        self,
+        _request: RequestCompletion,
+    ) -> Result<ConnectionDisposition, TransportError<Error>> {
+        // The envelope reader has consumed the response through HTTP end of
+        // stream. Dropping this last half also resets an unfinished upload.
+        let endpoint = self.endpoint.clone();
+        drop(self);
+        let state = endpoint.state.borrow();
+        Ok(if state.ended || state.closing || state.engine.is_done() {
+            ConnectionDisposition::Retired
+        } else {
+            ConnectionDisposition::Reusable
+        })
+    }
+}
+
 fn stream_write_failed(error: &CallError<Error>) -> bool {
     match error {
         CallError::Body(body) | CallError::Envelope(EnvelopeError::Body(body)) => {
@@ -133,6 +175,8 @@ pub(super) async fn exchange_head<T, E>(
     head: impl Future<Output = Result<T, E>>,
     write_failed: impl FnOnce(&E) -> bool,
 ) -> Result<T, E> {
+    // Poll the final head first and keep the same future if the writer
+    // completes or fails while the driver is still assembling that head.
     let mut head = pin!(head);
     let first = {
         let mut send = pin!(send);
@@ -151,3 +195,7 @@ pub(super) async fn exchange_head<T, E>(
         First::Send(Err(error)) => Err(error),
     }
 }
+
+#[cfg(test)]
+#[path = "streaming_tests.rs"]
+mod tests;

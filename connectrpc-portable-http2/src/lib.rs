@@ -284,6 +284,7 @@ struct State<R: Role> {
     driver: Option<Waker>,
     acceptor: Option<Waker>,
     ended: bool,
+    closing: bool,
     stats: Stats,
 }
 
@@ -416,6 +417,7 @@ impl<R: Role> State<R> {
                         wake(&mut slot.writer);
                     }
                 }
+                Event::GoAway { .. } => self.closing = true,
                 _ => {}
             }
         }
@@ -445,6 +447,7 @@ impl<R: Role> Endpoint<R> {
                 driver: None,
                 acceptor: None,
                 ended: false,
+                closing: false,
                 stats: Stats::default(),
             })),
         }
@@ -515,6 +518,7 @@ impl<R: Role> Endpoint<R> {
     /// Start a graceful HTTP/2 shutdown. Keep driving the socket until done.
     pub fn shutdown(&self) {
         let mut state = self.state.borrow_mut();
+        state.closing = true;
         state.engine.shutdown();
         wake(&mut state.driver);
     }
