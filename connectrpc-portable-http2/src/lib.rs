@@ -1,6 +1,6 @@
 #![no_std]
 
-//! Single-threaded HTTP/2 for generated bidirectional Connect calls.
+//! Single-threaded HTTP/2 for generated Connect calls.
 //!
 //! The caller drives a connected cleartext socket and polls the stream halves
 //! on the same executor thread. Give each socket its own [`Endpoint`]. Feed
@@ -13,6 +13,7 @@
 //! The adapter bounds connection and stream credit with [`CONFIG`]. It releases
 //! receive credit as the application reads a body and resets individual streams
 //! when their generated calls are canceled.
+//! Enable the `unary` feature for bare-body unary Connect calls.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -41,6 +42,11 @@ use h2_net::{
     frame::StreamId,
 };
 use http_net::OwnedRequestHead;
+
+#[cfg(feature = "unary")]
+mod unary;
+#[cfg(feature = "unary")]
+pub use unary::{UnaryError, UnaryExchange};
 
 /// Initial receive window per stream, in bytes.
 pub const WINDOW: u32 = 65_535;
@@ -98,6 +104,9 @@ pub enum Error {
     /// The engine terminated the connection.
     #[error(transparent)]
     Connection(#[from] ConnError),
+    /// The stream ended with an HTTP/2 error other than cancellation.
+    #[error("HTTP/2 stream reset: {0:?}")]
+    Reset(ErrorCode),
     /// All local stream slots are occupied.
     #[error("HTTP/2 exceeded the adapter's stream capacity")]
     Capacity,
@@ -113,6 +122,13 @@ pub enum Error {
 }
 
 type Fields = Vec<(String, Vec<u8>)>;
+
+fn header_views(fields: &Fields) -> Vec<Header<'_>> {
+    fields
+        .iter()
+        .map(|(name, value)| Header::new(name, value))
+        .collect()
+}
 
 /// Receive credit bounds the queued bytes. Fixed blocks keep growth from
 /// requesting two overlapping window-sized allocations on bare metal.
@@ -386,6 +402,8 @@ impl<R: Role> State<R> {
                         } else if R::CLIENT && slot.inbound_end && code == ErrorCode::NO_ERROR {
                             slot.writer_canceled = true;
                             wake(&mut slot.writer);
+                        } else if code != ErrorCode::CANCEL {
+                            slot.cancel(TransportError::Io(Error::Reset(code)));
                         } else {
                             slot.cancel(TransportError::Canceled);
                         }
@@ -552,7 +570,7 @@ impl<R: Role> Endpoint<R> {
     }
 }
 
-/// Client transport for generated bidirectional calls.
+/// Client transport for generated Connect calls.
 pub struct Dial {
     /// Shared endpoint for the caller's socket driver.
     pub endpoint: Endpoint<Client>,
@@ -568,6 +586,34 @@ impl Dial {
             authority,
         }
     }
+
+    fn open_stream<'a>(
+        &self,
+        path: &str,
+        fields: impl Iterator<Item = Header<'a>>,
+    ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
+        let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
+        let mut state = self.endpoint.state.borrow_mut();
+        if state.ended || state.slots.len() == STREAMS {
+            return Err(TransportError::Io(Error::Capacity));
+        }
+        let id = state
+            .engine
+            .send_request(
+                &RequestParts {
+                    method: "POST",
+                    scheme: Scheme::Http,
+                    authority: &self.authority,
+                    path,
+                    fields: &fields,
+                },
+                false,
+            )
+            .map_err(|error| TransportError::Io(error.into()))?;
+        state.slots.push(Slot::new(id));
+        wake(&mut state.driver);
+        Ok(self.endpoint.halves(id))
+    }
 }
 
 impl ClientTransport for Dial {
@@ -579,30 +625,9 @@ impl ClientTransport for Dial {
         &self,
         request: UploadRequest<'_>,
     ) -> Result<(Tx<Client>, Rx<Client>), CallError<Error>> {
-        let fields: Vec<_> = request
-            .headers()
-            .map(|field| (field.name, field.value))
-            .collect();
-        let mut state = self.endpoint.state.borrow_mut();
-        if state.ended || state.slots.len() == STREAMS {
-            return Err(BodyError::Transport(TransportError::Io(Error::Capacity)).into());
-        }
-        let id = state
-            .engine
-            .send_request(
-                &RequestParts {
-                    method: "POST",
-                    scheme: Scheme::Http,
-                    authority: &self.authority,
-                    path: request.path(),
-                    fields: &fields,
-                },
-                false,
-            )
-            .map_err(|error| BodyError::Transport(TransportError::Io(error.into())))?;
-        state.slots.push(Slot::new(id));
-        wake(&mut state.driver);
-        Ok(self.endpoint.halves(id))
+        Ok(self
+            .open_stream(request.path(), request.headers())
+            .map_err(BodyError::Transport)?)
     }
 }
 
@@ -692,23 +717,30 @@ impl<R: Role> BodyWrite for Tx<R> {
     }
 }
 
+impl Tx<Server> {
+    fn write_head<'a>(
+        &self,
+        status: u16,
+        fields: impl Iterator<Item = Header<'a>>,
+    ) -> Result<(), TransportError<Error>> {
+        let mut state = self.endpoint.state.borrow_mut();
+        state.slot(self.id)?.error()?;
+        let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
+        state
+            .engine
+            .send_headers(self.id, status, &fields, false)
+            .map_err(|err| TransportError::Io(err.into()))?;
+        wake(&mut state.driver);
+        Ok(())
+    }
+}
+
 impl ResponseTransport for Tx<Server> {
     async fn start_response(
         &mut self,
         head: WireResponseHead<'_>,
     ) -> Result<(), TransportError<Error>> {
-        let mut state = self.endpoint.state.borrow_mut();
-        state.slot(self.id)?.error()?;
-        let fields: Vec<_> = head
-            .headers()
-            .map(|field| (field.name, field.value))
-            .collect();
-        state
-            .engine
-            .send_headers(self.id, head.status, &fields, false)
-            .map_err(|err| TransportError::Io(err.into()))?;
-        wake(&mut state.driver);
-        Ok(())
+        self.write_head(head.status, head.headers())
     }
 }
 
@@ -760,9 +792,9 @@ impl<R: Role> BodyRead for Rx<R> {
     }
 }
 
-impl ResponseBody for Rx<Client> {
-    async fn receive_head(&mut self, head: &mut ResponseHead<'_>) -> Result<(), CallError<Error>> {
-        let (status, fields) = poll_fn(|cx| {
+impl Rx<Client> {
+    async fn take_head(&mut self) -> Result<(u16, Fields), TransportError<Error>> {
+        poll_fn(|cx| {
             let mut state = self.endpoint.state.borrow_mut();
             let slot = state.slot(self.id)?;
             slot.error()?;
@@ -773,12 +805,13 @@ impl ResponseBody for Rx<Client> {
             Poll::Pending
         })
         .await
-        .map_err(BodyError::Transport)?;
-        let fields: Vec<_> = fields
-            .iter()
-            .map(|(name, value)| Header::new(name, value))
-            .collect();
-        head.accept(status, &fields)?;
+    }
+}
+
+impl ResponseBody for Rx<Client> {
+    async fn receive_head(&mut self, head: &mut ResponseHead<'_>) -> Result<(), CallError<Error>> {
+        let (status, fields) = self.take_head().await.map_err(BodyError::Transport)?;
+        head.accept(status, &header_views(&fields))?;
         Ok(())
     }
 }

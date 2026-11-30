@@ -1,7 +1,7 @@
 [package]
 name = "connectrpc-portable-http2"
 version = "0.9.0"
-description = "Bidirectional Connect transport over caller-driven HTTP/2 I/O"
+description = "Portable Connect transport over caller-driven HTTP/2 I/O"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -10,6 +10,9 @@ categories = ["network-programming", "no-std"]
 
 [workspace]
 resolver = "2"
+
+[features]
+unary = ["connectrpc-portable/unary"]
 
 [dependencies]
 connectrpc-portable = { version = "0.9.0", path = "../connectrpc-portable", default-features = false, features = ["bidirectional"] }
