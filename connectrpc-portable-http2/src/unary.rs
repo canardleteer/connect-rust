@@ -1,9 +1,7 @@
-use core::{future::poll_fn, pin::pin, task::Poll};
-
 use alloc::vec::Vec;
 use connectrpc_portable::{
     Header, Limits,
-    transport::{BodyError, TransportError, write_body},
+    transport::{BodyError, write_body},
     unary::{
         self, CallError, ClientTransport, Request, RequestError, ResponseReceiver, WireRequest,
         WireResponse,
@@ -12,7 +10,10 @@ use connectrpc_portable::{
 use h2_net::conn::Server;
 use http_net::OwnedRequestHead;
 
-use crate::{Dial, Endpoint, Error, Rx, Tx, header_views};
+use crate::{
+    Dial, Endpoint, Error, Rx, Tx, header_views,
+    streaming::{body_write_failed, exchange_head},
+};
 
 /// Error preparing to send or writing a unary HTTP/2 response.
 #[derive(Debug, thiserror::Error)]
@@ -93,49 +94,11 @@ impl ClientTransport for Dial {
         let (status, fields) = exchange_head(
             write_body(&mut send, request.body),
             async { receive.take_head().await.map_err(BodyError::Transport) },
-            |error| {
-                matches!(
-                    error,
-                    BodyError::Transport(
-                        TransportError::Io(_)
-                            | TransportError::Truncated
-                            | TransportError::Canceled
-                    )
-                )
-            },
+            body_write_failed,
         )
         .await?;
         drop(send);
         response.set_head(status, &header_views(&fields))?;
         response.read(&mut receive).await
-    }
-}
-
-enum First<T, E> {
-    Head(Result<T, E>),
-    Send(Result<(), E>),
-}
-
-async fn exchange_head<T, E>(
-    send: impl Future<Output = Result<(), E>>,
-    head: impl Future<Output = Result<T, E>>,
-    write_failed: impl FnOnce(&E) -> bool,
-) -> Result<T, E> {
-    let mut head = pin!(head);
-    let first = {
-        let mut send = pin!(send);
-        poll_fn(|cx| {
-            if let Poll::Ready(result) = head.as_mut().poll(cx) {
-                return Poll::Ready(First::Head(result));
-            }
-            send.as_mut().poll(cx).map(First::Send)
-        })
-        .await
-    };
-    match first {
-        First::Head(result) => result,
-        First::Send(Ok(())) => head.await,
-        First::Send(Err(error)) if write_failed(&error) => head.await.or(Err(error)),
-        First::Send(Err(error)) => Err(error),
     }
 }

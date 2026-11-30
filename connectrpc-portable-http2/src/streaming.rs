@@ -1,0 +1,153 @@
+use core::{future::poll_fn, pin::pin, task::Poll};
+
+use alloc::vec::Vec;
+
+use connectrpc_portable::{
+    Header, Limits,
+    streaming::{
+        CallError, ClientTransport, EnvelopeError, Request, RequestError, ResponseHead,
+        ResponseTransport, ServerTransport, WireRequest, WireResponseHead,
+        bidirectional::ResponseBody,
+    },
+    transport::{BodyError, BodyRead, BodyWrite, TransportError},
+};
+use h2_net::conn::{Client, Server};
+use http_net::OwnedRequestHead;
+
+use crate::{Dial, Endpoint, Error, Rx, Tx};
+
+impl Endpoint<Server> {
+    /// Wait for a stream that can be passed to generated streaming dispatch.
+    pub async fn accept_streaming(&self) -> Option<StreamingExchange> {
+        let (head, input, output) = self.accept().await?;
+        Some(StreamingExchange {
+            head,
+            input,
+            output,
+        })
+    }
+}
+
+/// One accepted HTTP/2 streaming exchange.
+///
+/// Drive this exchange under the caller's deadline. Dropping it releases the
+/// stream slot and resets any unfinished request or response.
+pub struct StreamingExchange {
+    head: OwnedRequestHead,
+    input: Rx<Server>,
+    output: Tx<Server>,
+}
+
+impl StreamingExchange {
+    /// Validate this exchange's request head for generated dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection if the request fails Connect header validation.
+    pub fn request<'limits>(
+        &self,
+        limits: &'limits Limits,
+    ) -> Result<Request<'limits>, RequestError> {
+        let head = self.head.view();
+        let fields: Vec<_> = head
+            .headers()
+            .map(|(name, value)| Header::new(name, value))
+            .collect();
+        Request::prepare(head.method_str(), head.target(), &fields, limits)
+    }
+}
+
+impl BodyRead for StreamingExchange {
+    type Error = Error;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Error>> {
+        self.input.read(output).await
+    }
+}
+
+impl BodyWrite for StreamingExchange {
+    type Error = Error;
+
+    async fn write(&mut self, input: &[u8]) -> Result<usize, TransportError<Error>> {
+        self.output.write(input).await
+    }
+
+    async fn finish(&mut self) -> Result<(), TransportError<Error>> {
+        self.output.finish().await
+    }
+}
+
+impl ServerTransport for StreamingExchange {
+    async fn start(&mut self, head: WireResponseHead<'_>) -> Result<(), TransportError<Error>> {
+        self.output.start_response(head).await
+    }
+}
+
+impl ClientTransport for Dial {
+    type Error = Error;
+    type Body<'a> = Rx<Client>;
+
+    async fn exchange<'a>(
+        &'a mut self,
+        request: WireRequest<'_>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Error>> {
+        let (mut send, mut receive) = self
+            .open_stream(request.path, request.headers())
+            .map_err(BodyError::Transport)?;
+        exchange_head(
+            async { Ok(request.send(&mut send).await?) },
+            receive.receive_head(head),
+            stream_write_failed,
+        )
+        .await?;
+        Ok(receive)
+    }
+}
+
+fn stream_write_failed(error: &CallError<Error>) -> bool {
+    match error {
+        CallError::Body(body) | CallError::Envelope(EnvelopeError::Body(body)) => {
+            body_write_failed(body)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn body_write_failed(error: &BodyError<Error>) -> bool {
+    matches!(
+        error,
+        BodyError::Transport(
+            TransportError::Io(_) | TransportError::Truncated | TransportError::Canceled
+        )
+    )
+}
+
+enum First<T, E> {
+    Head(Result<T, E>),
+    Send(Result<(), E>),
+}
+
+pub(super) async fn exchange_head<T, E>(
+    send: impl Future<Output = Result<(), E>>,
+    head: impl Future<Output = Result<T, E>>,
+    write_failed: impl FnOnce(&E) -> bool,
+) -> Result<T, E> {
+    let mut head = pin!(head);
+    let first = {
+        let mut send = pin!(send);
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = head.as_mut().poll(cx) {
+                return Poll::Ready(First::Head(result));
+            }
+            send.as_mut().poll(cx).map(First::Send)
+        })
+        .await
+    };
+    match first {
+        First::Head(result) => result,
+        First::Send(Ok(())) => head.await,
+        First::Send(Err(error)) if write_failed(&error) => head.await.or(Err(error)),
+        First::Send(Err(error)) => Err(error),
+    }
+}

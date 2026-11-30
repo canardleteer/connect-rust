@@ -43,8 +43,10 @@ use h2_net::{
 };
 use http_net::OwnedRequestHead;
 
+mod streaming;
 #[cfg(feature = "unary")]
 mod unary;
+pub use streaming::StreamingExchange;
 #[cfg(feature = "unary")]
 pub use unary::{UnaryError, UnaryExchange};
 
