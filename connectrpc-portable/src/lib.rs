@@ -12,6 +12,8 @@ pub mod binary;
 mod codec;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod context;
+#[cfg(any(feature = "unary", feature = "streaming"))]
+mod interceptor;
 mod limits;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod metadata;
@@ -31,6 +33,8 @@ pub mod unary;
 
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use context::RequestContext;
+#[cfg(any(feature = "unary", feature = "streaming"))]
+pub use interceptor::MiddlewareError;
 pub use limits::Limits;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};

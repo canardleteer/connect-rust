@@ -16,4 +16,5 @@ pub use client::{
     WireRequest,
 };
 pub use get::{GetError, GetLimits};
+pub use server::{InterceptedResponse, Interceptor};
 pub use server::{Payload, Request, RequestError, ResponseError, WireResponse};

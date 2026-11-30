@@ -1,5 +1,5 @@
 use alloc::string::ToString;
-use core::future::Future;
+use core::{future::Future, ops::AsyncFnOnce};
 
 use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 
@@ -7,11 +7,38 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 use super::JsonError;
 use super::{Codec, Decoded, GetError, GetLimits, Method, ProtocolError, Response, get};
 use crate::{
-    Code, Header, Limits, Metadata, MetadataError, RequestContext, Status, Timeout, binary,
+    Code, Header, Limits, Metadata, MetadataError, MiddlewareError, RequestContext, Status,
+    Timeout, binary,
     metadata::{reserved, validate_custom},
     protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, read_body},
 };
+
+/// Typed middleware around a generated unary handler.
+#[allow(async_fn_in_trait)]
+pub trait Interceptor {
+    /// Inspect the decoded request, call the next handler, or return a failure.
+    ///
+    /// Pass a prepared request with updated context to `next` to lend typed
+    /// application extensions to the downstream handler.
+    async fn intercept<'body, In: HasMessageView, Out: Message>(
+        &self,
+        request: &Request<'_>,
+        message: Decoded<'body, In>,
+        next: impl AsyncFnOnce(
+            &Request<'_>,
+            Decoded<'body, In>,
+        ) -> Result<Response<Out>, MiddlewareError>,
+    ) -> Result<Response<Out>, MiddlewareError>;
+}
+
+/// The wire reply and any local failure from opt-in unary interception.
+pub struct InterceptedResponse<'out> {
+    /// Bounded reply ready to send to the peer.
+    pub reply: WireResponse<'out>,
+    /// Original cause when middleware supplied an error status.
+    pub failure: Option<MiddlewareError>,
+}
 
 /// A unary reply that can reuse borrowed storage.
 pub enum Payload<'a, M: HasMessageView> {
@@ -267,7 +294,54 @@ impl<'a> Request<'a> {
             Ok(message) => message,
             Err(error) => return error.reply(self.limits, output),
         };
-        let response = handler(message).await;
+        self.encode_response(method, handler(message).await, output, cache)
+    }
+
+    /// Run a typed interceptor around the decoded handler and encode its reply.
+    ///
+    /// # Errors
+    /// Returns a local failure encoding the result or its response headers.
+    /// Middleware failures produce their public status and are returned alongside it.
+    pub async fn handle_intercepted<'body, 'out, In: HasMessageView, Out: Message>(
+        &self,
+        method: &Method<In, Out>,
+        body: &'body [u8],
+        output: &'out mut [u8],
+        cache: &mut SizeCache,
+        interceptor: &impl Interceptor,
+        handler: impl AsyncFnOnce(&Request<'_>, Decoded<'body, In>) -> Response<Out>,
+    ) -> Result<InterceptedResponse<'out>, ResponseError> {
+        let message = match self.decode(method, body) {
+            Ok(message) => message,
+            Err(error) => {
+                return Ok(InterceptedResponse {
+                    reply: error.reply(self.limits, output)?,
+                    failure: None,
+                });
+            }
+        };
+        let (response, failure) = match interceptor
+            .intercept(self, message, async |request, message| {
+                Ok(handler(request, message).await)
+            })
+            .await
+        {
+            Ok(response) => (response, None),
+            Err(error) => (Response::error(error.status().clone()), Some(error)),
+        };
+        Ok(InterceptedResponse {
+            reply: self.encode_response(method, response, output, cache)?,
+            failure,
+        })
+    }
+
+    fn encode_response<'out, In, Out: Message>(
+        &self,
+        method: &Method<In, Out>,
+        response: Response<Out>,
+        output: &'out mut [u8],
+        cache: &mut SizeCache,
+    ) -> Result<WireResponse<'out>, ResponseError> {
         response.encode_with(
             self.limits,
             output,

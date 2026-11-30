@@ -112,6 +112,7 @@ pub(super) fn generate_file(
         let mut handlers = TokenStream::new();
         let mut calls = TokenStream::new();
         let mut dispatch = TokenStream::new();
+        let mut intercepted_dispatch = TokenStream::new();
         let mut payload_handlers = TokenStream::new();
         let mut payload_dispatch = TokenStream::new();
         for method in service.method.iter().filter(|method| is_unary(method)) {
@@ -160,6 +161,12 @@ pub(super) fn generate_file(
                 #path => request.handle(
                     &#descriptor, _body, output, _cache,
                     |message| #trait_name::#method_ident(&self.0, request, message),
+                ).await,
+            });
+            intercepted_dispatch.extend(quote! {
+                #path => request.handle_intercepted(
+                    &#descriptor, _body, output, _cache, _interceptor,
+                    async |request, message| #trait_name::#method_ident(&self.0, request, message).await,
                 ).await,
             });
             if batch.portable_unary_payloads {
@@ -256,6 +263,30 @@ pub(super) fn generate_file(
                         #dispatch
                         _ => ::connectrpc_portable::unary::RequestError::Procedure
                             .reply(request.limits(), output),
+                    }
+                }
+
+                /// Dispatch a unary request through typed middleware.
+                /// # Errors
+                /// Returns a local failure encoding the wire reply or its headers.
+                pub async fn dispatch_with_interceptor<'out>(
+                    &self,
+                    request: &::connectrpc_portable::unary::Request<'_>,
+                    _body: &[u8],
+                    output: &'out mut [u8],
+                    _cache: &mut ::buffa::SizeCache,
+                    _interceptor: &impl ::connectrpc_portable::unary::Interceptor,
+                ) -> ::core::result::Result<
+                    ::connectrpc_portable::unary::InterceptedResponse<'out>,
+                    ::connectrpc_portable::unary::ResponseError,
+                > {
+                    match request.path() {
+                        #intercepted_dispatch
+                        _ => Ok(::connectrpc_portable::unary::InterceptedResponse {
+                            reply: ::connectrpc_portable::unary::RequestError::Procedure
+                                .reply(request.limits(), output)?,
+                            failure: None,
+                        }),
                     }
                 }
             }
