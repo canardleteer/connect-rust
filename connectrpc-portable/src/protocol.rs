@@ -44,9 +44,24 @@ impl<M> Response<M> {
     }
 }
 
-/// A generated procedure path and its request and response types.
+/// The number of request and response messages in a protobuf RPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamType {
+    /// One request and one response.
+    Unary,
+    /// A stream of requests and one response.
+    ClientStream,
+    /// One request and a stream of responses.
+    ServerStream,
+    /// A stream of requests and a stream of responses.
+    BidiStream,
+}
+
+/// A typed procedure path with optional protobuf method metadata.
 pub struct Method<Request, Response> {
     path: &'static str,
+    full_name: Option<&'static str>,
+    stream_type: Option<StreamType>,
     messages: PhantomData<fn(Request) -> Response>,
     #[cfg(feature = "json")]
     pub(crate) json_request: Option<JsonCodec<Request>>,
@@ -59,6 +74,8 @@ impl<Request, Response> Method<Request, Response> {
     pub const fn new(path: &'static str) -> Self {
         Self {
             path,
+            full_name: None,
+            stream_type: None,
             messages: PhantomData,
             #[cfg(feature = "json")]
             json_request: None,
@@ -70,6 +87,27 @@ impl<Request, Response> Method<Request, Response> {
     /// The HTTP request path, including its leading slash.
     pub const fn path(&self) -> &'static str {
         self.path
+    }
+
+    /// Attach the fully qualified protobuf method name and RPC shape.
+    pub const fn with_descriptor(
+        mut self,
+        full_name: &'static str,
+        stream_type: StreamType,
+    ) -> Self {
+        self.full_name = Some(full_name);
+        self.stream_type = Some(stream_type);
+        self
+    }
+
+    /// The protobuf method name, such as `example.v1.Echo.Ping`, when available.
+    pub const fn full_name(&self) -> Option<&'static str> {
+        self.full_name
+    }
+
+    /// The protobuf RPC shape, when available.
+    pub const fn stream_type(&self) -> Option<StreamType> {
+        self.stream_type
     }
 }
 
@@ -169,4 +207,23 @@ pub(crate) fn request_timeout(headers: &[Header<'_>]) -> Result<Option<Timeout>,
         .map(str::parse::<Timeout>)
         .transpose()
         .map_err(|_| ProtocolError::Header("connect-timeout-ms"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_descriptor_preserves_the_case_sensitive_path() {
+        const ROUTE: &str = "/example.v1.Echo/Ping";
+        let path_only = Method::<(), ()>::new(ROUTE);
+        assert_eq!(path_only.path(), ROUTE);
+        assert_eq!(path_only.full_name(), None);
+        assert_eq!(path_only.stream_type(), None);
+
+        let described = path_only.with_descriptor("example.v1.Echo.Ping", StreamType::ServerStream);
+        assert_eq!(described.path(), ROUTE);
+        assert_eq!(described.full_name(), Some("example.v1.Echo.Ping"));
+        assert_eq!(described.stream_type(), Some(StreamType::ServerStream));
+    }
 }

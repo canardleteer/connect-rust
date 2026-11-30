@@ -2969,6 +2969,8 @@ mod tests {
         let code = &companion.content;
         assert!(code.contains("::connectrpc_portable::unary::Method"));
         assert!(code.contains("/fixture.nested.PingService/Ping"));
+        assert!(code.contains("\"fixture.nested.PingService.Ping\""));
+        assert!(code.contains("::connectrpc_portable::StreamType::Unary"));
         assert!(code.contains("::core::result::Result"));
         assert!(!code.contains("/fixture.nested.PingService/Watch"));
         assert!(!code.contains("::std::"));
@@ -2998,6 +3000,10 @@ mod tests {
         assert!(code.contains("::connectrpc_portable::streaming::Method"));
         assert!(code.contains("/fixture.nested.PingService/Watch"));
         assert!(code.contains("/fixture.nested.PingService/Collect"));
+        assert!(code.contains("\"fixture.nested.PingService.Watch\""));
+        assert!(code.contains("\"fixture.nested.PingService.Collect\""));
+        assert!(code.contains("::connectrpc_portable::StreamType::ServerStream"));
+        assert!(code.contains("::connectrpc_portable::StreamType::ClientStream"));
         assert!(code.contains("::connectrpc_portable::streaming::RequestSource"));
         assert!(code.contains("pub struct PingServiceStreamingClient"));
         assert!(!code.contains("/fixture.nested.PingService/Talk"));
@@ -3015,6 +3021,8 @@ mod tests {
         assert!(code.contains("pub struct PingServiceBidirectionalClient"));
         assert!(code.contains("pub struct PingServiceBidirectionalServer"));
         assert!(code.contains("/fixture.nested.PingService/Talk"));
+        assert!(code.contains("\"fixture.nested.PingService.Talk\""));
+        assert!(code.contains("::connectrpc_portable::StreamType::BidiStream"));
         assert!(code.contains("::streaming::bidirectional::Halves"));
         let compact: String = code.split_whitespace().collect();
         assert!(compact.contains("request.handle_bidirectional"));
@@ -3040,6 +3048,7 @@ mod tests {
         .unwrap();
         let code = portable.file[0].content.as_ref().unwrap();
         assert!(code.contains("/PingService/Ping"));
+        assert!(code.contains("\"PingService.Ping\""));
         assert!(code.contains("#[cfg(feature = \"client\")]"));
         assert!(code.contains("::connectrpc_portable::unary::Client"));
         assert!(!code.contains("::connectrpc::"));

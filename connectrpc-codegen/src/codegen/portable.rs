@@ -23,9 +23,27 @@ pub(super) fn is_bidirectional(method: &MethodDescriptorProto) -> bool {
 fn method_descriptor(
     gate: &TokenStream,
     declaration: TokenStream,
-    constructor: TokenStream,
+    runtime: &TokenStream,
+    full_service_name: &str,
+    method: &MethodDescriptorProto,
     json_feature: Option<&str>,
 ) -> TokenStream {
+    let name = method.name.as_deref().unwrap_or("");
+    let path = format!("/{full_service_name}/{name}");
+    let full_name = format!("{full_service_name}.{name}");
+    let stream_type = match (
+        method.client_streaming.unwrap_or(false),
+        method.server_streaming.unwrap_or(false),
+    ) {
+        (false, false) => quote! { Unary },
+        (true, false) => quote! { ClientStream },
+        (false, true) => quote! { ServerStream },
+        (true, true) => quote! { BidiStream },
+    };
+    let constructor = quote! {
+        #runtime::Method::new(#path)
+            .with_descriptor(#full_name, ::connectrpc_portable::StreamType::#stream_type)
+    };
     if let Some(feature) = json_feature {
         quote! {
             #gate
@@ -91,14 +109,15 @@ pub(super) fn generate_file(
             let response =
                 resolver.rust_type(method.output_type.as_deref().unwrap_or(""), package)?;
             let declaration = quote! {
-                /// Procedure path and message types.
+                /// Typed protobuf method descriptor.
                 pub const #descriptor: ::connectrpc_portable::unary::Method<#input, #response>
             };
-            let constructor = quote! { ::connectrpc_portable::unary::Method::new(#path) };
             descriptors.extend(method_descriptor(
                 &unary_gate,
                 declaration,
-                constructor,
+                &quote! { ::connectrpc_portable::unary },
+                &full_name,
+                method,
                 batch.portable_json_feature.as_deref(),
             ));
             handlers.extend(quote! {
@@ -222,10 +241,12 @@ fn generate_streaming(
         descriptors.extend(method_descriptor(
             &gate,
             quote! {
-                /// Procedure path and message types.
+                /// Typed protobuf method descriptor.
                 pub const #descriptor: #stream::Method<#input, #output>
             },
-            quote! { #stream::Method::new(#path) },
+            &stream,
+            full_name,
+            method,
             batch.portable_json_feature.as_deref(),
         ));
         if method.client_streaming.unwrap_or(false) {
@@ -393,10 +414,12 @@ fn generate_bidirectional(
         descriptors.extend(method_descriptor(
             &gate,
             quote! {
-                /// Procedure path and message types.
+                /// Typed protobuf method descriptor.
                 pub const #descriptor: #stream::Method<#input, #output>
             },
-            quote! { #stream::Method::new(#path) },
+            &stream,
+            full_name,
+            method,
             batch.portable_json_feature.as_deref(),
         ));
         handlers.extend(quote! {

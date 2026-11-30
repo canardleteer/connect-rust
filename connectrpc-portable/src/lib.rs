@@ -29,6 +29,8 @@ pub mod unary;
 pub use limits::Limits;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use metadata::{Header, Metadata, MetadataError, ReplyMetadata};
+#[cfg(any(feature = "unary", feature = "streaming"))]
+pub use protocol::StreamType;
 pub use scratch::{Scratch, ScratchError};
 pub use status::{Code, ErrorDetail, Status};
 #[cfg(any(feature = "unary", feature = "streaming"))]
