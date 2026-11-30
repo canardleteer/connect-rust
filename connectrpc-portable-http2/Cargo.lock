@@ -23,6 +23,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "buffa-types"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b15b05c8418f1e200e406e5b19df97400dffa833e2450e4392c506896cbc97ac"
+dependencies = [
+ "buffa",
+ "bytes",
+ "thiserror",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -44,11 +55,23 @@ dependencies = [
 name = "connectrpc-portable-http2"
 version = "0.9.0"
 dependencies = [
+ "base64",
+ "buffa",
+ "buffa-types",
  "connectrpc-portable",
+ "connectrpc-types",
  "h2-net",
  "http-net",
  "percent-encoding",
  "thiserror",
+]
+
+[[package]]
+name = "connectrpc-types"
+version = "0.9.0"
+dependencies = [
+ "buffa",
+ "buffa-types",
 ]
 
 [[package]]

@@ -10,7 +10,7 @@ pub struct Limits {
     pub max_request_bytes: usize,
     /// Maximum response message size in bytes, for sending or receiving.
     pub max_response_bytes: usize,
-    /// Maximum wire bytes in a Connect JSON error or end-stream response.
+    /// Maximum wire bytes in a Connect JSON error or gRPC rich status message.
     pub max_error_bytes: usize,
     /// Maximum number of HTTP headers, counting repeated names separately.
     pub max_header_count: usize,

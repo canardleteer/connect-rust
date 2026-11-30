@@ -152,7 +152,7 @@ impl UploadResponse for Rx<Client> {
     }
 }
 
-fn stream_write_failed(error: &CallError<Error>) -> bool {
+pub(super) fn stream_write_failed(error: &CallError<Error>) -> bool {
     match error {
         CallError::Body(body) | CallError::Envelope(EnvelopeError::Body(body)) => {
             body_write_failed(body)

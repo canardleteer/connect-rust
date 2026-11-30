@@ -1,0 +1,3 @@
+kind: Added
+body: The portable HTTP/2 adapter supports native protobuf gRPC unary calls and typed gRPC status details.
+time: 2026-11-30T14:00:00.000000000+00:00

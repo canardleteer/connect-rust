@@ -112,6 +112,7 @@ pub(super) fn generate_file(
         let mut handlers = TokenStream::new();
         let mut calls = TokenStream::new();
         let mut dispatch = TokenStream::new();
+        let mut prepared_dispatch = TokenStream::new();
         let mut intercepted_dispatch = TokenStream::new();
         let mut payload_handlers = TokenStream::new();
         let mut payload_dispatch = TokenStream::new();
@@ -160,6 +161,12 @@ pub(super) fn generate_file(
             dispatch.extend(quote! {
                 #path => request.handle(
                     &#descriptor, _body, output, _cache,
+                    |message| #trait_name::#method_ident(&self.0, request, message),
+                ).await,
+            });
+            prepared_dispatch.extend(quote! {
+                #path => request.handle_prepared(
+                    &#descriptor, _body, _output, _cache,
                     |message| #trait_name::#method_ident(&self.0, request, message),
                 ).await,
             });
@@ -263,6 +270,30 @@ pub(super) fn generate_file(
                         #dispatch
                         _ => ::connectrpc_portable::unary::RequestError::Procedure
                             .reply(request.limits(), output),
+                    }
+                }
+
+                /// Dispatch a framed unary request and prepare its message or status.
+                ///
+                /// # Errors
+                /// Returns a local encoding failure.
+                pub async fn dispatch_prepared<'out>(
+                    &self,
+                    request: &::connectrpc_portable::unary::Request<'_>,
+                    _body: &[u8],
+                    _output: &'out mut [u8],
+                    _cache: &mut ::buffa::SizeCache,
+                ) -> ::core::result::Result<
+                    ::connectrpc_portable::unary::PreparedReply<'out>,
+                    ::connectrpc_portable::unary::ResponseError,
+                > {
+                    match request.path() {
+                        #prepared_dispatch
+                        _ => ::core::result::Result::Ok(
+                            ::connectrpc_portable::unary::PreparedReply::error(
+                                ::connectrpc_portable::unary::RequestError::Procedure.status(),
+                            )
+                        ),
                     }
                 }
 

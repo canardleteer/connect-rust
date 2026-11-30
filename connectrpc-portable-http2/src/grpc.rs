@@ -19,6 +19,8 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode, utf8_percent_encode};
 
 use crate::{Endpoint, Error, Fields, Rx, Tx, header_views, wake};
 
+mod detail;
+
 const MEDIA: Header<'static> = Header::new("content-type", b"application/grpc");
 const CONNECT_PROTO: &[u8] = b"application/connect+proto";
 const STATUS: &str = "grpc-status";
@@ -52,12 +54,26 @@ pub enum GrpcError {
     /// The head did not describe an uncompressed protobuf gRPC call.
     #[error("invalid native gRPC headers")]
     Headers,
+    /// The peer did not advertise the gRPC media type.
+    #[error("expected the native gRPC media type")]
+    Media,
+    /// The peer selected an unsupported message encoding.
+    #[error("unsupported gRPC message encoding")]
+    Encoding,
     /// The timeout did not fit the adapter's portable timeout representation.
     #[error("invalid gRPC timeout")]
     Timeout,
     /// The peer omitted or malformed its terminal status.
     #[error("missing or invalid gRPC status")]
     Status,
+    /// A unary exchange had a missing or extra message.
+    #[cfg(feature = "unary")]
+    #[error("unary gRPC requires exactly one message")]
+    MessageCount,
+    /// A unary gRPC message frame was malformed.
+    #[cfg(feature = "unary")]
+    #[error("invalid gRPC message frame")]
+    MessageFrame,
 }
 
 fn invalid(error: GrpcError) -> CallError<Error> {
@@ -88,11 +104,20 @@ fn check_head(fields: &[Header<'_>]) -> Result<(), GrpcError> {
     if !media.eq_ignore_ascii_case("application/grpc")
         && !media.eq_ignore_ascii_case("application/grpc+proto")
     {
-        return Err(GrpcError::Headers);
+        return Err(
+            if media
+                .get(..17)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/grpc+"))
+            {
+                GrpcError::Headers
+            } else {
+                GrpcError::Media
+            },
+        );
     }
     for name in ["grpc-encoding", "content-encoding"] {
         if single(fields, name)?.is_some_and(|value| !value.eq_ignore_ascii_case(b"identity")) {
-            return Err(GrpcError::Headers);
+            return Err(GrpcError::Encoding);
         }
     }
     Ok(())
@@ -160,7 +185,7 @@ fn format_timeout(timeout: Timeout) -> String {
     }
 }
 
-fn decode_status(fields: &[Header<'_>]) -> Result<EndStream, CallError<Error>> {
+fn decode_status(fields: &[Header<'_>], limits: &Limits) -> Result<EndStream, CallError<Error>> {
     let number = single(fields, STATUS)
         .map_err(invalid)?
         .and_then(|value| str::from_utf8(value).ok())
@@ -172,12 +197,15 @@ fn decode_status(fields: &[Header<'_>]) -> Result<EndStream, CallError<Error>> {
     if number == 0 && details.is_some() {
         return Err(invalid(GrpcError::Status));
     }
-    let error = number.checked_sub(1).map(|index| {
+    let mut error = number.checked_sub(1).map(|index| {
         let mut status = Status::new(CODES.get(index as usize).copied().unwrap_or(Code::Unknown));
         status.message =
             message.map(|value| percent_decode(value).decode_utf8_lossy().into_owned());
         status
     });
+    if let (Some(status), Some(details)) = (&mut error, details) {
+        status.details = detail::parse(details, limits)?;
+    }
     Ok(EndStream {
         error,
         metadata: metadata(fields, true)?,
@@ -190,7 +218,7 @@ pub(crate) struct InboundTrailers {
     pub(crate) fields: Option<Fields>,
 }
 
-/// Client for native gRPC bidirectional calls over a caller-driven HTTP/2 connection.
+/// Client for native gRPC calls over a caller-driven HTTP/2 connection.
 pub struct GrpcDial {
     /// Shared endpoint for the caller's cleartext socket driver.
     pub endpoint: Endpoint<Client>,
@@ -205,6 +233,44 @@ impl GrpcDial {
             endpoint: Endpoint::client(),
             authority,
         }
+    }
+
+    fn open_call<'a>(
+        &self,
+        path: &str,
+        timeout: Option<Timeout>,
+        metadata: impl Iterator<Item = Header<'a>>,
+    ) -> Result<(Tx<Client>, GrpcRx), BodyError<Error>> {
+        let time = timeout.map(format_timeout);
+        let fields = [MEDIA, Header::new("te", b"trailers")]
+            .into_iter()
+            .chain(
+                time.as_ref()
+                    .map(|time| Header::new(TIMEOUT, time.as_bytes())),
+            )
+            .chain(
+                metadata
+                    .filter(|field| !reserved(field.name))
+                    .map(|field| Header::new(field.name, field.value)),
+            );
+        let (send, receive) = self
+            .endpoint
+            .open_stream(&self.authority, path, fields)
+            .map_err(BodyError::Transport)?;
+        receive
+            .endpoint
+            .state
+            .borrow_mut()
+            .slot(receive.id)
+            .map_err(BodyError::Transport)?
+            .grpc = Some(InboundTrailers::default());
+        Ok((
+            send,
+            GrpcRx {
+                receive,
+                trailers_only: None,
+            },
+        ))
     }
 }
 
@@ -223,32 +289,7 @@ impl ClientTransport for GrpcDial {
         {
             return Err(ProtocolError::UnexpectedCodec.into());
         }
-        let time = request.timeout().map(format_timeout);
-        let fields = [MEDIA, Header::new("te", b"trailers")]
-            .into_iter()
-            .chain(
-                time.as_ref()
-                    .map(|time| Header::new(TIMEOUT, time.as_bytes())),
-            )
-            .chain(request.headers().filter(|field| !reserved(field.name)));
-        let (send, receive) = self
-            .endpoint
-            .open_stream(&self.authority, request.path(), fields)
-            .map_err(BodyError::Transport)?;
-        receive
-            .endpoint
-            .state
-            .borrow_mut()
-            .slot(receive.id)
-            .map_err(BodyError::Transport)?
-            .grpc = Some(InboundTrailers::default());
-        Ok((
-            send,
-            GrpcRx {
-                receive,
-                trailers_only: None,
-            },
-        ))
+        Ok(self.open_call(request.path(), request.timeout(), request.headers())?)
     }
 }
 
@@ -271,15 +312,18 @@ impl ResetStream for GrpcRx {
     }
 }
 
-impl ResponseBody for GrpcRx {
-    async fn receive_head(&mut self, head: &mut ResponseHead<'_>) -> Result<(), CallError<Error>> {
+impl GrpcRx {
+    async fn read_grpc_head(
+        &mut self,
+        limits: &Limits,
+    ) -> Result<(u16, Metadata), CallError<Error>> {
         let (http_status, fields) = self
             .receive
             .take_head()
             .await
             .map_err(BodyError::Transport)?;
         let views = header_views(&fields);
-        head.limits()
+        limits
             .check_headers(views.iter().copied())
             .map_err(ProtocolError::from)?;
         if http_status == 200 {
@@ -296,28 +340,14 @@ impl ResponseBody for GrpcRx {
             .as_ref()
             .is_some_and(|trailers| trailers.head_ended);
         if trailers_only && http_status == 200 {
-            head.accept_with_http_trailers(http_status, Metadata::default())?;
             self.trailers_only = Some(fields);
+            Ok((http_status, Metadata::default()))
         } else {
-            if views
-                .iter()
-                .any(|field| matches!(field.name, STATUS | MESSAGE | DETAILS))
-            {
-                return Err(invalid(GrpcError::Status));
-            }
-            head.accept_with_http_trailers(http_status, metadata(&views, false)?)?;
+            Ok((http_status, metadata(&views, false)?))
         }
-        Ok(())
     }
 
-    fn uses_http_trailers(&self) -> bool {
-        true
-    }
-
-    async fn receive_http_trailers(
-        &mut self,
-        limits: &Limits,
-    ) -> Result<EndStream, CallError<Error>> {
+    async fn read_grpc_trailers(&mut self, limits: &Limits) -> Result<EndStream, CallError<Error>> {
         let fields = if let Some(fields) = self.trailers_only.take() {
             fields
         } else {
@@ -336,7 +366,25 @@ impl ResponseBody for GrpcRx {
         limits
             .check_headers(views.iter().copied())
             .map_err(ProtocolError::from)?;
-        decode_status(&views)
+        decode_status(&views, limits)
+    }
+}
+
+impl ResponseBody for GrpcRx {
+    async fn receive_head(&mut self, head: &mut ResponseHead<'_>) -> Result<(), CallError<Error>> {
+        let (status, metadata) = self.read_grpc_head(head.limits()).await?;
+        Ok(head.accept_with_http_trailers(status, metadata)?)
+    }
+
+    fn uses_http_trailers(&self) -> bool {
+        true
+    }
+
+    async fn receive_http_trailers(
+        &mut self,
+        limits: &Limits,
+    ) -> Result<EndStream, CallError<Error>> {
+        self.read_grpc_trailers(limits).await
     }
 }
 
@@ -375,17 +423,7 @@ impl GrpcExchange {
     /// Returns invalid headers, unsupported framing, or a metadata budget failure.
     pub fn request<'a>(&self, limits: &'a Limits) -> Result<Request<'a>, CallError<Error>> {
         let head = self.head.view();
-        let fields: Vec<_> = head
-            .headers()
-            .map(|(name, value)| Header::new(name, value))
-            .collect();
-        limits
-            .check_headers(fields.iter().copied())
-            .map_err(ProtocolError::from)?;
-        check_head(&fields).map_err(invalid)?;
-        let wire_timeout = single(&fields, TIMEOUT)
-            .and_then(|value| value.map(timeout).transpose())
-            .map_err(invalid)?;
+        let (fields, wire_timeout) = request_fields(&self.head, limits)?;
         Request::prepare_with_http_trailers(
             head.method_str(),
             head.target(),
@@ -402,10 +440,75 @@ impl GrpcExchange {
     }
 }
 
+fn request_fields<'a>(
+    head: &'a OwnedRequestHead,
+    limits: &Limits,
+) -> Result<(Vec<Header<'a>>, Option<Timeout>), CallError<Error>> {
+    let fields: Vec<_> = head
+        .view()
+        .headers()
+        .map(|(name, value)| Header::new(name, value))
+        .collect();
+    limits
+        .check_headers(fields.iter().copied())
+        .map_err(ProtocolError::from)?;
+    check_head(&fields).map_err(invalid)?;
+    let wire_timeout = single(&fields, TIMEOUT)
+        .and_then(|value| value.map(timeout).transpose())
+        .map_err(invalid)?;
+    Ok((fields, wire_timeout))
+}
+
+#[cfg(feature = "unary")]
+mod unary;
+#[cfg(feature = "unary")]
+pub use unary::GrpcUnaryError;
+
 /// Write half of a native gRPC server call.
 pub struct GrpcTx {
     output: Tx<Server>,
     started: bool,
+}
+
+impl GrpcTx {
+    fn end_grpc(
+        &mut self,
+        http_status: u16,
+        fields: &[(&str, &[u8])],
+    ) -> Result<(), CallError<Error>> {
+        let mut state = self.output.endpoint.state.borrow_mut();
+        let id = self.output.id;
+        state
+            .slot(id)
+            .and_then(|slot| slot.error())
+            .map_err(BodyError::Transport)?;
+        let result = if self.started {
+            state.engine.send_trailers(id, fields)
+        } else {
+            state.engine.send_headers(id, http_status, fields, true)
+        };
+        result.map_err(|error| BodyError::Transport(TransportError::Io(error.into())))?;
+        state.slot(id).map_err(BodyError::Transport)?.outbound_end = true;
+        wake(&mut state.driver);
+        Ok(())
+    }
+
+    fn start_grpc<'a>(
+        &mut self,
+        status: u16,
+        metadata: impl Iterator<Item = Header<'a>>,
+        limits: &Limits,
+    ) -> Result<(), TransportError<Error>> {
+        let fields: Vec<_> = core::iter::once(MEDIA)
+            .chain(metadata.filter(|field| !reserved(field.name)))
+            .collect();
+        limits
+            .check_headers(fields.iter().copied())
+            .map_err(|_| TransportError::Io(GrpcError::Headers.into()))?;
+        self.output.write_head(status, fields.into_iter())?;
+        self.started = true;
+        Ok(())
+    }
 }
 
 impl BodyWrite for GrpcTx {
@@ -428,15 +531,7 @@ impl ResponseTransport for GrpcTx {
         &mut self,
         head: WireResponseHead<'_>,
     ) -> Result<(), TransportError<Error>> {
-        let fields: Vec<_> = core::iter::once(MEDIA)
-            .chain(head.headers().filter(|field| !reserved(field.name)))
-            .collect();
-        head.limits()
-            .check_headers(fields.iter().copied())
-            .map_err(|_| TransportError::Io(GrpcError::Headers.into()))?;
-        self.output.write_head(head.status, fields.into_iter())?;
-        self.started = true;
-        Ok(())
+        self.start_grpc(head.status, head.headers(), head.limits())
     }
 
     async fn finish_http_trailers(
@@ -451,7 +546,7 @@ impl ResponseTransport for GrpcTx {
                 .unwrap_or(1)
                 + 1
         });
-        let number = number.to_string();
+        let number_text = number.to_string();
         let message = end
             .error
             .as_ref()
@@ -460,6 +555,20 @@ impl ResponseTransport for GrpcTx {
             return Err(ProtocolError::from(MetadataError::Limit).into());
         }
         let message = message.map(|value| utf8_percent_encode(value, MESSAGE_ESCAPE).to_string());
+        let explicit_details = end.metadata.iter().filter(|field| field.name == DETAILS);
+        let mut explicit_details = explicit_details.map(|field| field.value);
+        let explicit = explicit_details.next();
+        if explicit_details.next().is_some() || (end.error.is_none() && explicit.is_some()) {
+            return Err(invalid(GrpcError::Status));
+        }
+        let details = match (&end.error, explicit) {
+            (_, Some(value)) => {
+                detail::validate(value, limits)?;
+                None
+            }
+            (Some(status), None) => detail::encode(status, number as i32, limits)?,
+            _ => None,
+        };
         let metadata = end
             .metadata
             .iter()
@@ -467,38 +576,26 @@ impl ResponseTransport for GrpcTx {
         let fields: Vec<_> = (!self.started)
             .then_some(MEDIA)
             .into_iter()
-            .chain([Header::new(STATUS, number.as_bytes())])
+            .chain([Header::new(STATUS, number_text.as_bytes())])
             .chain(
                 message
                     .as_ref()
                     .map(|text| Header::new(MESSAGE, text.as_bytes())),
+            )
+            .chain(
+                details
+                    .as_ref()
+                    .map(|value| Header::new(DETAILS, value.as_bytes())),
             )
             .chain(metadata)
             .collect();
         limits
             .check_headers(fields.iter().copied())
             .map_err(ProtocolError::from)?;
-        if single(&fields, DETAILS).map_err(invalid)?.is_some() && end.error.is_none() {
-            return Err(invalid(GrpcError::Status));
-        }
         let fields: Vec<_> = fields
             .iter()
             .map(|field| (field.name, field.value))
             .collect();
-        let mut state = self.output.endpoint.state.borrow_mut();
-        let id = self.output.id;
-        state
-            .slot(id)
-            .and_then(|slot| slot.error())
-            .map_err(BodyError::Transport)?;
-        let result = if self.started {
-            state.engine.send_trailers(id, &fields)
-        } else {
-            state.engine.send_headers(id, 200, &fields, true)
-        };
-        result.map_err(|error| BodyError::Transport(TransportError::Io(error.into())))?;
-        state.slot(id).map_err(BodyError::Transport)?.outbound_end = true;
-        wake(&mut state.driver);
-        Ok(())
+        self.end_grpc(200, &fields)
     }
 }

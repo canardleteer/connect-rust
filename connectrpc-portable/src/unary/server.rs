@@ -7,8 +7,8 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 use super::JsonError;
 use super::{Codec, Decoded, GetError, GetLimits, Method, ProtocolError, Response, get};
 use crate::{
-    Code, Header, Limits, Metadata, MetadataError, MiddlewareError, RequestContext, Status,
-    Timeout, binary,
+    Code, Header, Limits, Metadata, MetadataError, MiddlewareError, ReplyMetadata, RequestContext,
+    Status, Timeout, binary,
     metadata::{reserved, validate_custom},
     protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, read_body},
@@ -95,6 +95,27 @@ impl<'a> Request<'a> {
         })
     }
 
+    /// Prepare a protobuf request with framing and wire headers handled by its adapter.
+    ///
+    /// # Errors
+    /// Returns an invalid method, path, metadata, or expired timeout.
+    pub fn prepare_framed(
+        method: &str,
+        path: &'a str,
+        headers: &'a [Header<'a>],
+        timeout: Option<Timeout>,
+        limits: &'a Limits,
+    ) -> Result<Self, RequestError> {
+        if method != "POST" {
+            return Err(RequestError::Method);
+        }
+        check_path(path)?;
+        limits
+            .check_headers(headers.iter().copied())
+            .map_err(ProtocolError::from)?;
+        Self::from_validated_head(path, headers, limits, false, Codec::Proto, timeout)
+    }
+
     /// Prepare a cacheable GET and decode its query message into caller storage.
     ///
     /// Use [`Self::decode`] or generated dispatch to enforce the procedure's
@@ -133,6 +154,17 @@ impl<'a> Request<'a> {
         let codec = codec()?;
         check_encoding(headers, "content-encoding")?;
         let timeout = request_timeout(headers)?;
+        Self::from_validated_head(path, headers, limits, is_get, codec, timeout)
+    }
+
+    fn from_validated_head(
+        path: &'a str,
+        headers: &'a [Header<'a>],
+        limits: &'a Limits,
+        is_get: bool,
+        codec: Codec,
+        timeout: Option<Timeout>,
+    ) -> Result<Self, RequestError> {
         if timeout.is_some_and(|duration| duration.duration().is_zero()) {
             return Err(RequestError::Deadline);
         }
@@ -295,6 +327,39 @@ impl<'a> Request<'a> {
             Err(error) => return error.reply(self.limits, output),
         };
         self.encode_response(method, handler(message).await, output, cache)
+    }
+
+    /// Invoke a typed handler and prepare its response for a framing adapter.
+    ///
+    /// # Errors
+    /// Returns a local encoding failure. Request decoding failures produce a typed status.
+    pub async fn handle_prepared<'body, 'out, In: HasMessageView, Out: Message, F>(
+        &self,
+        method: &Method<In, Out>,
+        body: &'body [u8],
+        output: &'out mut [u8],
+        cache: &mut SizeCache,
+        handler: impl FnOnce(Decoded<'body, In>) -> F,
+    ) -> Result<PreparedReply<'out>, ResponseError>
+    where
+        F: Future<Output = Response<Out>>,
+    {
+        let message = match self.decode(method, body) {
+            Ok(message) => message,
+            Err(error) => return Ok(PreparedReply::error(error.status())),
+        };
+        let response = handler(message).await;
+        let message = match response.message {
+            Ok(message) => {
+                let length = self.encode_owned(method, &message, output, cache)?;
+                Ok(&output[..length])
+            }
+            Err(status) => Err(status),
+        };
+        Ok(PreparedReply {
+            message,
+            metadata: response.metadata,
+        })
     }
 
     /// Run a typed interceptor around the decoded handler and encode its reply.
@@ -473,17 +538,8 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    /// Encode the rejection as an HTTP response, with JSON for Connect errors.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the required headers exceed their limits.
-    pub fn reply<'a>(
-        &self,
-        limits: &Limits,
-        output: &'a mut [u8],
-    ) -> Result<WireResponse<'a>, ResponseError> {
-        let (code, http) = match self {
+    fn wire_code(&self) -> (Option<Code>, u16) {
+        match self {
             Self::Method | Self::Get(GetError::Ineligible) => (None, 405),
             Self::Get(GetError::TargetLimit { .. }) => (None, 414),
             Self::Protocol(ProtocolError::ContentType) => (None, 415),
@@ -505,7 +561,27 @@ impl RequestError {
             Self::Protocol(_) | Self::Decode(_) | Self::Get(_) => {
                 (Some(Code::InvalidArgument), 400)
             }
-        };
+        }
+    }
+
+    /// Represent the rejection as a typed status for a framed reply.
+    pub fn status(&self) -> Status {
+        let (code, _) = self.wire_code();
+        let mut status = Status::new(code.unwrap_or(Code::InvalidArgument));
+        status.message = Some(self.to_string());
+        status
+    }
+
+    /// Encode the rejection as an HTTP response, with JSON for Connect errors.
+    ///
+    /// # Errors
+    /// Returns an error if the required headers exceed their limits.
+    pub fn reply<'a>(
+        &self,
+        limits: &Limits,
+        output: &'a mut [u8],
+    ) -> Result<WireResponse<'a>, ResponseError> {
+        let (code, http) = self.wire_code();
         let response = if let Some(code) = code {
             let mut status = Status::new(code);
             status.message = Some(self.to_string());
@@ -521,6 +597,24 @@ impl RequestError {
         };
         limits.check_headers(response.headers())?;
         Ok(response)
+    }
+}
+
+/// A unary result with its encoded message or typed status and separate metadata.
+pub struct PreparedReply<'a> {
+    /// The bare encoded message or the handler's typed status.
+    pub message: Result<&'a [u8], Status>,
+    /// Leading and trailing response metadata.
+    pub metadata: ReplyMetadata,
+}
+
+impl PreparedReply<'_> {
+    /// Construct an error reply without application metadata.
+    pub fn error(status: Status) -> Self {
+        Self {
+            message: Err(status),
+            metadata: ReplyMetadata::default(),
+        }
     }
 }
 

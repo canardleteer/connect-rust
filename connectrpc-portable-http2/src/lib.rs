@@ -14,7 +14,7 @@
 //! receive credit as the application reads a body and resets individual streams
 //! when their generated calls are canceled.
 //! Enable the `unary` feature for bare-body unary Connect calls.
-//! Enable `grpc` to use native protobuf gRPC for bidirectional calls.
+//! Enable `grpc` for native protobuf gRPC, with `unary` for unary calls.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -49,6 +49,8 @@ mod grpc;
 mod streaming;
 #[cfg(feature = "unary")]
 mod unary;
+#[cfg(all(feature = "grpc", feature = "unary"))]
+pub use grpc::GrpcUnaryError;
 #[cfg(feature = "grpc")]
 pub use grpc::{GrpcDial, GrpcError, GrpcExchange, GrpcRx, GrpcTx};
 pub use streaming::StreamingExchange;

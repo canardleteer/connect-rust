@@ -312,6 +312,40 @@ impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
             length: None,
         }
     }
+
+    /// Bounds and storage for an adapter that reads its own message framing.
+    pub fn framed_buffer(&mut self) -> (&'limits Limits, &mut [u8]) {
+        (self.limits, self.output)
+    }
+
+    /// Record a successfully framed protobuf reply after its terminal status.
+    ///
+    /// # Errors
+    /// Returns an invalid state, codec, or metadata budget violation.
+    pub fn accept_framed(
+        &mut self,
+        length: usize,
+        metadata: ReplyMetadata,
+    ) -> Result<(), ProtocolError> {
+        if self.head.is_some()
+            || self.length.is_some()
+            || length > self.output.len().min(self.limits.max_response_bytes)
+        {
+            return Err(ProtocolError::ResponseState);
+        }
+        if self.codec != Codec::Proto {
+            return Err(ProtocolError::UnexpectedCodec);
+        }
+        self.limits.check_headers(metadata.headers.iter())?;
+        self.limits.check_headers(metadata.trailers.iter())?;
+        self.head = Some(ReplyHead {
+            code: 200,
+            json: false,
+            metadata,
+        });
+        self.length = Some(length);
+        Ok(())
+    }
     /// Accept the final HTTP response status and headers.
     ///
     /// # Errors

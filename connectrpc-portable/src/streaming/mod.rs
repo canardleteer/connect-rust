@@ -243,6 +243,16 @@ impl EnvelopeReader {
         }
     }
 
+    /// Read uncompressed message frames from a body whose status is in HTTP trailers.
+    /// End of body between complete messages returns `None`.
+    pub const fn messages(direction: Direction) -> Self {
+        Self {
+            direction,
+            state: State::Open,
+            message_flags_only: true,
+        }
+    }
+
     fn with_message_flags_only(mut self, enabled: bool) -> Self {
         self.message_flags_only = enabled;
         self
@@ -294,7 +304,7 @@ impl EnvelopeReader {
         }
         let mut header = [0; HEADER_SIZE];
         if !fill(body, &mut header).await? {
-            if self.direction == Direction::Response {
+            if self.direction == Direction::Response && !self.message_flags_only {
                 return Err(EnvelopeError::MissingEnd);
             }
             self.state = State::Finished;

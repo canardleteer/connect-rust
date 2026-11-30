@@ -17,4 +17,4 @@ pub use client::{
 };
 pub use get::{GetError, GetLimits};
 pub use server::{InterceptedResponse, Interceptor};
-pub use server::{Payload, Request, RequestError, ResponseError, WireResponse};
+pub use server::{Payload, PreparedReply, Request, RequestError, ResponseError, WireResponse};

@@ -29,6 +29,7 @@
 //!
 //! | Feature | Default | Adds | Turning it off saves |
 //! |---|---|---|---|
+//! | `std` | on | Standard library support for Buffa | Supports targets with `alloc` alone when `json` is also off |
 //! | `json` | on | The `serde` impls with the protobuf JSON mapping, and `google::rpc::register_types` (see [JSON and `Any`](#json-and-any)) | The `serde` derives on these types, and the `json` features of `buffa` and `buffa-types` |
 //! | `views` | on | The `*View` / `*OwnedView` types, and the `HasMessageView` impls that `connectrpc` service code requires | Compile time only |
 //!
@@ -190,6 +191,7 @@
 //! [`ErrorDetail::from_message`]: https://docs.rs/connectrpc/latest/connectrpc/error/struct.ErrorDetail.html#method.from_message
 //! [`ErrorDetail::value`]: https://docs.rs/connectrpc/latest/connectrpc/error/struct.ErrorDetail.html#structfield.value
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 #[path = "generated/buffa/mod.rs"]
