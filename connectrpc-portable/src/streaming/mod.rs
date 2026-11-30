@@ -47,7 +47,7 @@ const END_STREAM: u8 = 0x02;
 pub enum CallError<E> {
     /// Middleware stopped the call. A server reports its status to the peer
     /// before returning this error to the adapter.
-    #[error("{0}")]
+    #[error(transparent)]
     Middleware(#[from] crate::MiddlewareError),
     /// A Connect request or response head is invalid.
     #[error(transparent)]

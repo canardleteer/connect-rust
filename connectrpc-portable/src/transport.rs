@@ -14,8 +14,9 @@ pub enum TransportError<E> {
     #[error("truncated HTTP body")]
     Truncated,
     /// An adapter-specific failure, including an incomplete HTTP body.
+    /// When the adapter error implements `core::error::Error`, it is the source.
     #[error("transport I/O failed")]
-    Io(E),
+    Io(#[source] E),
 }
 
 /// A reader for a single HTTP message body after HTTP framing is removed.

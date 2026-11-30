@@ -1,14 +1,25 @@
 use alloc::boxed::Box;
-use core::error::Error;
+use core::{error::Error, fmt};
 
 use crate::Status;
 
 /// A local middleware failure paired with the status sent to the peer.
-#[derive(Debug, thiserror::Error)]
-#[error("{status}")]
+#[derive(Debug)]
 pub struct MiddlewareError {
     status: Status,
     cause: Box<dyn Error + Send + Sync>,
+}
+
+impl fmt::Display for MiddlewareError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.status.fmt(formatter)
+    }
+}
+
+impl Error for MiddlewareError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.cause())
+    }
 }
 
 impl MiddlewareError {
