@@ -7,7 +7,7 @@ use core::{
 
 use connectrpc_portable::{
     Header, Timeout,
-    streaming::{CallError, ProtocolError, ResponseHead, UploadRequest, bidirectional},
+    streaming::{self, CallError, ProtocolError, ResponseHead, UploadRequest, bidirectional},
     transport::{BodyError, BodyRead, BodyWrite, TransportError},
 };
 #[cfg(feature = "unary")]
@@ -178,6 +178,34 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTranspo
         Ok(self
             .start(request.path(), request.timeout(), request.headers(), None)
             .await?)
+    }
+}
+
+impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientTransport
+    for Client<'_, R, W, T>
+{
+    type Error = Error<R::Error>;
+    type Body<'a>
+        = Receive<'a, R, W, T>
+    where
+        Self: 'a;
+
+    async fn exchange<'a>(
+        &'a mut self,
+        request: streaming::WireRequest<'_>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Self::Error>> {
+        let (mut send, mut receive) = self
+            .start(
+                request.path,
+                request.timeout,
+                request.headers(),
+                Some(request.body_len()),
+            )
+            .await?;
+        request.send(&mut send).await?;
+        bidirectional::ResponseBody::receive_head(&mut receive, head).await?;
+        Ok(receive)
     }
 }
 

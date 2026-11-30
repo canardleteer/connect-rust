@@ -1,0 +1,5 @@
+kind: Added
+body: |-
+    Stream progressive responses with `connectrpc-portable-http1` from
+    a fixed-length request envelope.
+time: 2026-11-29T16:41:00.000000000+00:00

@@ -81,6 +81,49 @@ fn chunk(body: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+#[test]
+fn server_streaming_uses_one_fixed_length_request_envelope() {
+    block_on(async {
+        let response = [HEAD, &chunk(MSG), &chunk(END), b"0\r\n\r\n"].concat();
+        let writer = Writer::default();
+        let mut headers = [0; 512];
+        let mut client = Rpc::new(
+            Client::new(
+                "host",
+                Fragment(&response),
+                writer.clone(),
+                &mut headers,
+                Clock,
+            ),
+            Limits::default(),
+        );
+        let mut results = client
+            .server_stream(
+                &METHOD,
+                &StringValue {
+                    value: "x".into(),
+                    ..Default::default()
+                },
+                CallOptions::default(),
+                &mut [0; 64],
+                &mut SizeCache::new(),
+            )
+            .await
+            .unwrap();
+        let expected = [
+            b"content-length: 8\r\nconnection: close\r\n\r\n".as_slice(),
+            MSG,
+        ]
+        .concat();
+        assert!(writer.wire.borrow().ends_with(&expected));
+        let mut receive = [0; 64];
+        let first = results.next(&mut receive).await.unwrap().unwrap();
+        assert_eq!(first.view().unwrap().value, "x");
+        assert!(results.next(&mut receive).await.unwrap().is_none());
+        assert!(results.trailers().is_some());
+    });
+}
+
 #[cfg(feature = "unary")]
 #[test]
 fn unary_fixed_length_and_single_deadline() {

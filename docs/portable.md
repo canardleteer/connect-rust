@@ -318,6 +318,21 @@ the returned reply with a fixed content length.
 Call `exchange.retire(shutdown_write, discard_limit)` under a short
 cleanup deadline. Use a fresh connection for the next call.
 
+### HTTP/1.1 server streaming
+
+Use the same one-shot HTTP/1.1 client in a generated server-streaming client.
+The adapter sends one request envelope with a fixed content length. The
+response arrives in HTTP chunks. Read items with the generated stream's
+`next` method and obtain trailing metadata from `trailers` after the terminal
+envelope. Drop the stream to release the response reader and its socket
+writer. Supply owned socket halves when dropping them should close the
+connection.
+
+For generated server dispatch, call `accept` and pass the returned exchange
+as `&mut exchange`. The adapter flushes each response envelope as the
+handler produces it. Apply the server's deadlines and retire the exchange
+with the same cleanup used for unary calls.
+
 ### HTTP/1.1 half-duplex
 
 Add `connectrpc-portable-http1` alongside the portable runtime and select the

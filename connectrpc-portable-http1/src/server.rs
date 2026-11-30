@@ -6,7 +6,8 @@ use connectrpc_portable::unary;
 use connectrpc_portable::{
     Header, Limits,
     streaming::{
-        ConnectionDisposition, Request, RequestError, ResponseTransport, WireResponseHead,
+        ConnectionDisposition, Request, RequestError, ResponseTransport, ServerTransport,
+        WireResponseHead,
     },
     transport::{BodyRead, BodyWrite, TransportError},
 };
@@ -219,6 +220,45 @@ impl<'io, R: Read, W: Write<Error = R::Error>> Server<'io, R, W> {
             }
         }
         Ok(ConnectionDisposition::Retired)
+    }
+}
+
+impl<R: Read, W: Write<Error = R::Error>> BodyRead for Server<'_, R, W> {
+    type Error = Error<R::Error>;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Self::Error>> {
+        self.bodies().0.read(output).await
+    }
+}
+
+impl<R: Read, W: Write<Error = R::Error>> BodyWrite for Server<'_, R, W> {
+    type Error = Error<R::Error>;
+
+    async fn write(&mut self, input: &[u8]) -> Result<usize, TransportError<Self::Error>> {
+        self.bodies().1.write(input).await
+    }
+
+    async fn flush(&mut self) -> Result<(), TransportError<Self::Error>> {
+        self.bodies().1.flush().await
+    }
+
+    async fn finish(&mut self) -> Result<(), TransportError<Self::Error>> {
+        self.bodies().1.finish().await
+    }
+}
+
+impl<R: Read, W: Write<Error = R::Error>> ServerTransport for Server<'_, R, W> {
+    async fn start(
+        &mut self,
+        head: WireResponseHead<'_>,
+    ) -> Result<(), TransportError<Error<R::Error>>> {
+        let complete = head.request_complete;
+        let (_, mut output) = self.bodies();
+        output.start_response(head).await?;
+        if complete {
+            output.flush().await?;
+        }
+        Ok(())
     }
 }
 
