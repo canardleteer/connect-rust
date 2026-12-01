@@ -4,7 +4,7 @@ use crate::{
     Code, Header, Limits, Metadata, Timeout,
     codec::Codec,
     grpc_status,
-    protocol::{check_path, header},
+    protocol::{check_path, has_media, header},
     streaming::{
         self, CallError, EndStream, EnvelopeError, ResponseTransport, ServerTransport,
         WireResponseHead,
@@ -32,6 +32,11 @@ impl<'a> Request<'a> {
         limits: &'a Limits,
     ) -> Result<Self, Rejection> {
         let kind = header(fields, "content-type").map_err(|_| Rejection::media())?;
+        if has_media(kind, "application/grpc-web-text")
+            || has_media(kind, "application/grpc-web-text+proto")
+        {
+            return Err(Rejection::status(Codec::Proto, Code::Unimplemented));
+        }
         let codec = media(kind).map_err(|_| Rejection::media())?;
         let reject = |code| Rejection::status(codec, code);
         limits

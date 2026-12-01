@@ -1735,15 +1735,22 @@ where
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let timeout_protocol = if ct.starts_with("application/grpc-web") {
-            Protocol::GrpcWeb
+        let media = ct.split(';').next().unwrap_or_default().trim();
+        let grpc_framing = if media.eq_ignore_ascii_case("application/grpc-web-text+json") {
+            None
+        } else if ct.starts_with("application/grpc-web") {
+            Some(Protocol::GrpcWeb)
         } else if ct.starts_with("application/grpc") {
-            Protocol::Grpc
+            Some(Protocol::Grpc)
         } else {
-            Protocol::Connect
+            None
         };
-        let deadline =
-            deadline_from_headers(req.headers(), timeout_protocol, &path, deadline_policy);
+        let deadline = deadline_from_headers(
+            req.headers(),
+            grpc_framing.unwrap_or(Protocol::Connect),
+            &path,
+            deadline_policy,
+        );
 
         // Drain the request body to avoid broken pipe on HTTP/1.1.
         let (_parts, body) = req.into_parts();
@@ -1753,13 +1760,9 @@ where
         )
         .await;
 
-        if ct.starts_with("application/grpc-web") {
+        if let Some(protocol) = grpc_framing {
             let err = ConnectError::unimplemented("unsupported content type");
-            let response = grpc_error_response(&err, Protocol::GrpcWeb, CodecFormat::Proto);
-            return Ok(response.map(ConnectRpcBody::Streaming));
-        } else if ct.starts_with("application/grpc") {
-            let err = ConnectError::unimplemented("unsupported content type");
-            let response = grpc_error_response(&err, Protocol::Grpc, CodecFormat::Proto);
+            let response = grpc_error_response(&err, protocol, CodecFormat::Proto);
             return Ok(response.map(ConnectRpcBody::Streaming));
         } else {
             // Unknown content type that doesn't match any protocol.
