@@ -8,7 +8,7 @@ use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
 
 #[cfg(feature = "json")]
 use super::JsonError;
-use super::{Codec, Decoded, GetError, GetLimits, Method, ProtocolError, Response, get};
+use super::{Codec, Decoded, GetConfig, GetError, GetLimits, Method, ProtocolError, Response, get};
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, MiddlewareError, ReplyMetadata, RequestContext,
     Status, Timeout, binary,
@@ -160,15 +160,43 @@ impl<'a> Request<'a> {
         target: &'a str,
         headers: &'a [Header<'a>],
         limits: &'a Limits,
-        mut bounds: GetLimits,
+        bounds: GetLimits,
         scratch: &'body mut [u8],
     ) -> Result<(Self, &'body [u8]), RequestError> {
-        bounds.max_message_bytes = bounds.max_message_bytes.min(limits.max_request_bytes);
-        let (path, codec, body) = get::decode_target(target, scratch, bounds)?;
-        Ok((
-            Self::prepare_fields(path, headers, limits, true, || Ok(codec))?,
-            body,
-        ))
+        Self::prepare_get_with_config(
+            target,
+            headers,
+            limits,
+            GetConfig::identity(bounds),
+            scratch,
+        )
+    }
+
+    /// Prepare a GET with optional compression and expand its message into caller storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error for malformed query data, unsupported codecs,
+    /// invalid metadata, an elapsed deadline, or an exceeded limit.
+    pub fn prepare_get_with_config<'body>(
+        target: &'a str,
+        headers: &'a [Header<'a>],
+        limits: &'a Limits,
+        mut config: GetConfig<'_>,
+        scratch: &'body mut [u8],
+    ) -> Result<(Self, &'body [u8]), RequestError> {
+        config.limits.max_message_bytes = config
+            .limits
+            .max_message_bytes
+            .min(limits.max_request_bytes);
+        let (path, codec, coding, body) = get::decode_target(target, scratch, config)?;
+        let mut request = Self::prepare_fields(path, headers, limits, true, || Ok(codec))?;
+        if config.compression.accept_encoding() != "identity" {
+            request.encode = config
+                .compression
+                .negotiate(header(headers, "accept-encoding")?, coding);
+        }
+        Ok((request, body))
     }
 
     fn prepare_fields(
@@ -822,6 +850,24 @@ impl<'a> WireResponse<'a> {
         }
         limits.check_headers(self.headers())?;
         Ok(self)
+    }
+
+    /// Apply GET response coding and merge `Accept-Encoding` into `Vary`
+    /// when the endpoint supports compression.
+    ///
+    /// # Errors
+    ///
+    /// Returns a compression or response header budget failure.
+    pub fn compress_get(
+        mut self,
+        config: &CompressionConfig,
+        encoding: Encoding,
+        limits: &Limits,
+    ) -> Result<Self, ResponseError> {
+        if config.accept_encoding() != "identity" {
+            self.metadata.vary_accept_encoding()?;
+        }
+        self.compress(config, encoding, limits)
     }
 
     /// HTTP body after the negotiated coding has been applied.

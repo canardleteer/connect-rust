@@ -13,8 +13,8 @@ server-streaming and client-streaming clients and servers.
 `streaming`. A build without RPC features exposes binary codecs, scratch
 storage, limits, and status types. The `json` feature adds ProtoJSON message support.
 Connect status bodies and terminal responses use JSON in all profiles.
-The portable HTTP profile defaults to identity encoding. HTTP/1.1 adapters can opt
-into cacheable GET for side-effect-free unary methods. The caller supplies
+The portable HTTP profile defaults to identity encoding. HTTP/1.1 and HTTP/2
+adapters can opt into cacheable GET for side-effect-free unary methods. The caller supplies
 the socket and any TLS setup.
 
 ## Generate bindings
@@ -92,6 +92,20 @@ streaming request with `with_context`. Middleware and the generated handler
 can retrieve typed extensions and the absolute deadline through `context()`.
 Store the deadline as the adapter's clock instant type and enforce it in the
 adapter.
+
+For a unary method with `NO_SIDE_EFFECTS`, use `unary::Client::call_get`
+with its generated `_SPEC` and a `GetLimits` budget. On the server, use
+`accept_unary_with_get` for HTTP/1.1 or `UnaryExchange::dispatch_with_get`
+for HTTP/2. Include the HTTP/2 request EOF check in the caller's
+deadline. Generate message maps with a deterministic order when their
+contents contribute to a cache key.
+
+Use `Client::with_get_compression` to select GET request and response
+codings. On the server, pass a `GetConfig` to
+`accept_unary_with_get_config` or `UnaryExchange::dispatch_with_get_config`.
+The configuration uses separate compressed-wire budgets for both
+directions. `GetLimits` bounds the complete target and the expanded
+request. Compression-enabled GET responses vary by `Accept-Encoding`.
 
 Handlers receive `Decoded::Binary` with a view tied to input storage or
 `Decoded::Json` with an owned message. `Decoded::into_owned` lets a

@@ -4,8 +4,8 @@ use connectrpc_portable::{
     compression::{CompressionConfig, Encoding},
     transport::{BodyError, BodyRead, TransportError, write_body},
     unary::{
-        self, CallError, ClientTransport, GetError, GetLimits, GetTransport, Request, RequestError,
-        ResponseReceiver, WireRequest, WireResponse,
+        self, CallError, ClientTransport, GetConfig, GetError, GetLimits, GetTransport, Request,
+        RequestError, ResponseReceiver, WireRequest, WireResponse,
     },
 };
 use h2_net::conn::{Client, Server};
@@ -118,9 +118,29 @@ impl UnaryExchange {
     ///
     /// Returns a stream or reply encoding failure.
     pub async fn dispatch_with_get<'reply>(
-        mut self,
+        self,
         limits: &Limits,
         bounds: GetLimits,
+        decoded: &mut [u8],
+        dispatch: impl AsyncFnOnce(
+            Result<Request<'_>, RequestError>,
+            &mut UnaryBody<'_>,
+        ) -> Result<WireResponse<'reply>, unary::ResponseError>,
+    ) -> Result<(), UnaryError> {
+        self.dispatch_with_get_config(limits, GetConfig::identity(bounds), decoded, dispatch)
+            .await
+    }
+
+    /// Dispatch a unary POST or cacheable GET using the endpoint's compression
+    /// configuration. Drive the future under the caller's deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stream or reply encoding failure.
+    pub async fn dispatch_with_get_config<'reply>(
+        mut self,
+        limits: &Limits,
+        get: GetConfig<'_>,
         decoded: &mut [u8],
         dispatch: impl AsyncFnOnce(
             Result<Request<'_>, RequestError>,
@@ -132,8 +152,9 @@ impl UnaryExchange {
             .headers()
             .map(|(name, value)| Header::new(name, value))
             .collect();
-        let (prepared, mut input) = if head.method_str() == "GET" {
-            match Request::prepare_get(head.target(), &fields, limits, bounds, decoded) {
+        let is_get = head.method_str() == "GET";
+        let (prepared, mut input) = if is_get {
+            match Request::prepare_get_with_config(head.target(), &fields, limits, get, decoded) {
                 Ok((request, bytes)) => {
                     if self
                         .input
@@ -151,11 +172,25 @@ impl UnaryExchange {
             }
         } else {
             (
-                Request::prepare(head.method_str(), head.target(), &fields, limits),
+                Request::prepare_with_compression(
+                    head.method_str(),
+                    head.target(),
+                    &fields,
+                    limits,
+                    get.compression,
+                ),
                 UnaryBody::Post(&mut self.input),
             )
         };
+        let coding = prepared
+            .as_ref()
+            .map_or(Encoding::IDENTITY, Request::response_encoding);
         let reply = dispatch(prepared, &mut input).await?;
+        let reply = if is_get {
+            reply.compress_get(get.compression, coding, limits)?
+        } else {
+            reply.compress(get.compression, coding, limits)?
+        };
         send_reply(&mut self.output, reply).await
     }
 }

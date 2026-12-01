@@ -15,6 +15,6 @@ pub use client::{
     CallError, Client, ClientBuffers, ClientTransport, RemoteError, Reply, ResponseReceiver,
     WireRequest,
 };
-pub use get::{GetError, GetLimits};
+pub use get::{GetConfig, GetError, GetLimits};
 pub use server::{InterceptedResponse, Interceptor};
 pub use server::{Payload, PreparedReply, Request, RequestError, ResponseError, WireResponse};

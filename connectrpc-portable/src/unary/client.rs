@@ -192,6 +192,7 @@ pub struct Client<T> {
     transport: T,
     limits: Limits,
     compression: CompressionConfig,
+    get_compression: CompressionConfig,
 }
 
 impl<T> Client<T> {
@@ -201,6 +202,7 @@ impl<T> Client<T> {
             transport,
             limits,
             compression: CompressionConfig::new(),
+            get_compression: CompressionConfig::new(),
         }
     }
 
@@ -208,6 +210,13 @@ impl<T> Client<T> {
     #[must_use]
     pub fn with_compression(mut self, compression: CompressionConfig) -> Self {
         self.compression = compression;
+        self
+    }
+
+    /// Configure request coding and accepted response codings for cacheable GET.
+    #[must_use]
+    pub fn with_get_compression(mut self, compression: CompressionConfig) -> Self {
+        self.get_compression = compression;
         self
     }
 
@@ -297,6 +306,11 @@ impl<T: GetTransport> Client<T> {
             true,
         )?;
         let max_body = self.limits.max_request_bytes.min(bounds.max_message_bytes);
+        let compression = &self.get_compression;
+        request.compression = compression;
+        self.limits
+            .check_headers(request.headers())
+            .map_err(ProtocolError::from)?;
         let size = encode_message(
             method,
             message,
@@ -305,15 +319,24 @@ impl<T: GetTransport> Client<T> {
             buffers.send,
             buffers.size_cache,
         )?;
+        let encoding = compression.encode_request();
+        let message = &buffers.send[..size];
+        let compressed = if message.is_empty() {
+            None
+        } else {
+            encoding.compress(message)?
+        };
         let target = get::encode_target(
             method.path(),
             options.codec,
-            &buffers.send[..size],
+            compressed.as_ref().and_then(|_| encoding.name()),
+            compressed.as_deref().unwrap_or(message),
             bounds.max_target_bytes,
         )?;
         request.path = &target;
 
         let mut response = ResponseReceiver::new(&self.limits, buffers.receive, options.codec);
+        response.compression = compression;
         self.transport.exchange_get(request, &mut response).await?;
         response.complete(method)
     }

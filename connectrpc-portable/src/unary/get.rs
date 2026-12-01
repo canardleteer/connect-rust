@@ -3,11 +3,12 @@ use alloc::{borrow::Cow, string::String, vec::Vec};
 use base64::{
     DecodeSliceError, Engine,
     alphabet::URL_SAFE,
-    encoded_len,
+    decoded_len_estimate, encoded_len,
     engine::{DecodePaddingMode, GeneralPurpose, general_purpose::NO_PAD},
 };
 
 use super::{Codec, ProtocolError, RequestError};
+use crate::compression::{CompressionConfig, CompressionError, Encoding, storage};
 
 const QUERY_BASE64: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE,
@@ -19,8 +20,27 @@ const QUERY_BASE64: GeneralPurpose = GeneralPurpose::new(
 pub struct GetLimits {
     /// Maximum bytes in the procedure path and query together.
     pub max_target_bytes: usize,
-    /// Maximum decoded message bytes, before protobuf or ProtoJSON decoding.
+    /// Maximum expanded message bytes, before protobuf or ProtoJSON decoding.
     pub max_message_bytes: usize,
+}
+
+/// Limits and compression preferences for an endpoint that accepts Connect GET.
+#[derive(Clone, Copy)]
+pub struct GetConfig<'a> {
+    /// Bounds on the request target and its expanded message.
+    pub limits: GetLimits,
+    /// Registered codings, compression threshold, and per-direction wire budgets.
+    pub compression: &'a CompressionConfig,
+}
+
+impl GetConfig<'_> {
+    /// Configure GET with identity coding.
+    pub const fn identity(limits: GetLimits) -> Self {
+        Self {
+            limits,
+            compression: CompressionConfig::identity(),
+        }
+    }
 }
 
 /// Rejection of a cacheable unary GET.
@@ -47,58 +67,86 @@ pub enum GetError {
 pub(super) fn encode_target(
     path: &str,
     codec: Codec,
+    compression: Option<&str>,
     message: &[u8],
     limit: usize,
 ) -> Result<String, GetError> {
-    let (prefix, size) = match codec {
-        Codec::Proto => (
-            "?connect=v1&base64=1&encoding=proto&message=",
-            encoded_len(message.len(), false).unwrap_or(usize::MAX),
-        ),
+    const VERSION: &str = "?connect=v1";
+    const BASE64: &str = "&base64=1";
+    const COMPRESSION: &str = "&compression=";
+    let codec_suffix = match codec {
+        Codec::Proto => "&encoding=proto&message=",
         #[cfg(feature = "json")]
-        Codec::Json => (
-            "?connect=v1&encoding=json&message=",
-            message.iter().fold(0usize, |size, byte| {
-                size.saturating_add(if unreserved(*byte) { 1 } else { 3 })
-            }),
-        ),
+        Codec::Json => "&encoding=json&message=",
     };
-    let size = path.len().saturating_add(prefix.len()).saturating_add(size);
+    let use_base64 = codec == Codec::Proto || compression.is_some();
+    let (base64_query, message_size) = if use_base64 {
+        (
+            BASE64,
+            encoded_len(message.len(), false).unwrap_or(usize::MAX),
+        )
+    } else {
+        ("", percent_encoded_len(message))
+    };
+    let compression_size = compression.map_or(0, |name| {
+        COMPRESSION
+            .len()
+            .saturating_add(percent_encoded_len(name.as_bytes()))
+    });
+    let size = path
+        .len()
+        .saturating_add(VERSION.len() + base64_query.len() + codec_suffix.len())
+        .saturating_add(compression_size)
+        .saturating_add(message_size);
     if size > limit || size > isize::MAX as usize {
         return Err(GetError::TargetLimit { limit });
     }
     let mut target = String::with_capacity(size);
     target.push_str(path);
-    target.push_str(prefix);
-    match codec {
-        Codec::Proto => QUERY_BASE64.encode_string(message, &mut target),
-        #[cfg(feature = "json")]
-        Codec::Json => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            for &byte in message {
-                if unreserved(byte) {
-                    target.push(char::from(byte));
-                } else {
-                    target.push('%');
-                    target.push(char::from(HEX[usize::from(byte >> 4)]));
-                    target.push(char::from(HEX[usize::from(byte & 15)]));
-                }
-            }
-        }
+    target.push_str(VERSION);
+    target.push_str(base64_query);
+    if let Some(compression) = compression {
+        target.push_str(COMPRESSION);
+        percent_encode(compression.as_bytes(), &mut target);
+    }
+    target.push_str(codec_suffix);
+    if use_base64 {
+        QUERY_BASE64.encode_string(message, &mut target);
+    } else {
+        percent_encode(message, &mut target);
     }
     Ok(target)
 }
 
-#[cfg(feature = "json")]
 fn unreserved(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+}
+
+fn percent_encoded_len(bytes: &[u8]) -> usize {
+    bytes.iter().fold(0usize, |size, &byte| {
+        size.saturating_add(if unreserved(byte) { 1 } else { 3 })
+    })
+}
+
+fn percent_encode(bytes: &[u8], target: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &byte in bytes {
+        if unreserved(byte) {
+            target.push(char::from(byte));
+        } else {
+            target.push('%');
+            target.push(char::from(HEX[usize::from(byte >> 4)]));
+            target.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
 }
 
 pub(super) fn decode_target<'head, 'body>(
     target: &'head str,
     scratch: &'body mut [u8],
-    bounds: GetLimits,
-) -> Result<(&'head str, Codec, &'body [u8]), RequestError> {
+    config: GetConfig<'_>,
+) -> Result<(&'head str, Codec, Encoding, &'body [u8]), RequestError> {
+    let bounds = config.limits;
     if target.len() > bounds.max_target_bytes {
         return Err(GetError::TargetLimit {
             limit: bounds.max_target_bytes,
@@ -135,12 +183,12 @@ pub(super) fn decode_target<'head, 'body>(
     if version.as_deref().is_some_and(|value| value != b"v1") {
         return Err(GetError::Query.into());
     }
-    if compression
+    let coding = compression
         .as_deref()
-        .is_some_and(|value| !value.eq_ignore_ascii_case(b"identity"))
-    {
-        return Err(ProtocolError::Encoding.into());
-    }
+        .map(core::str::from_utf8)
+        .transpose()
+        .map_err(|_| GetError::Query)?;
+    let compression = config.compression.decode(coding, true)?;
     let codec = match encoding.as_deref().ok_or(GetError::Query)? {
         b"proto" => Codec::Proto,
         #[cfg(feature = "json")]
@@ -150,13 +198,26 @@ pub(super) fn decode_target<'head, 'body>(
     let message = message.ok_or(GetError::Query)?;
     let limit = scratch.len().min(bounds.max_message_bytes);
     let output = &mut scratch[..limit];
-    let length = if base64.as_deref() == Some(b"1") {
-        QUERY_BASE64
-            .decode_slice(message, output)
-            .map_err(|error| match error {
-                DecodeSliceError::DecodeError(_) => RequestError::Get(GetError::Query),
-                DecodeSliceError::OutputSliceTooSmall => RequestError::BodyLimit,
-            })?
+    let use_base64 = base64.as_deref() == Some(b"1");
+    let length = if compression.name().is_some() {
+        if message.is_empty() {
+            0
+        } else {
+            if !use_base64 {
+                return Err(GetError::Query.into());
+            }
+            let capacity = decoded_len_estimate(message.len()).min(compression.wire_limit);
+            let mut wire = storage(capacity).map_err(|_| RequestError::BodyLimit)?;
+            let length = decode_base64(&message, &mut wire)?;
+            compression
+                .expand(&wire[..length], output, limit)
+                .map_err(|error| match error {
+                    CompressionError::Limit => RequestError::BodyLimit,
+                    CompressionError::Invalid => GetError::Query.into(),
+                })?
+        }
+    } else if use_base64 {
+        decode_base64(&message, output)?
     } else {
         core::str::from_utf8(&message).map_err(|_| GetError::Query)?;
         output
@@ -165,7 +226,16 @@ pub(super) fn decode_target<'head, 'body>(
             .copy_from_slice(&message);
         message.len()
     };
-    Ok((path, codec, &output[..length]))
+    Ok((path, codec, compression, &output[..length]))
+}
+
+fn decode_base64(input: &[u8], output: &mut [u8]) -> Result<usize, RequestError> {
+    QUERY_BASE64
+        .decode_slice(input, output)
+        .map_err(|error| match error {
+            DecodeSliceError::DecodeError(_) => GetError::Query.into(),
+            DecodeSliceError::OutputSliceTooSmall => RequestError::BodyLimit,
+        })
 }
 
 fn form_decode(value: &str) -> Result<Cow<'_, [u8]>, GetError> {

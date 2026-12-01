@@ -27,6 +27,7 @@ pub use server::{RequestBody, ResponseBody, Server, accept, accept_with_compress
 #[cfg(feature = "unary")]
 pub use server::{
     UnaryBody, UnaryError, accept_unary, accept_unary_with_compression, accept_unary_with_get,
+    accept_unary_with_get_config,
 };
 #[cfg(feature = "grpc-web")]
 pub use server::{accept_grpc_web, accept_grpc_web_with_compression};

@@ -79,6 +79,27 @@ impl Metadata {
             .map(|(name, value)| Header::new(name, value.as_bytes()))
     }
 
+    #[cfg(feature = "unary")]
+    pub(crate) fn vary_accept_encoding(&mut self) -> Result<(), MetadataError> {
+        let mut fields = self.0.iter_mut().filter(|(name, _)| name == "vary");
+        let Some((_, first)) = fields.next() else {
+            return self.append("vary", "Accept-Encoding");
+        };
+        let covers_encoding = |value: &str| {
+            value
+                .split(',')
+                .map(str::trim_ascii)
+                .any(|field| field == "*" || field.eq_ignore_ascii_case("Accept-Encoding"))
+        };
+        if !covers_encoding(first) && !fields.any(|(_, value)| covers_encoding(value)) {
+            if !first.trim_ascii().is_empty() {
+                first.push_str(", ");
+            }
+            first.push_str("Accept-Encoding");
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "streaming")]
     pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0

@@ -196,6 +196,38 @@ pub async fn accept_unary_with_get<'io, 'reply, R: Read, W: Write<Error = R::Err
         &mut UnaryBody<'_, 'io, R>,
     ) -> Result<unary::WireResponse<'reply>, unary::ResponseError>,
 ) -> Result<Server<'io, R, W>, UnaryError<R::Error>> {
+    accept_unary_with_get_config(
+        read,
+        write,
+        scratch,
+        limits,
+        unary::GetConfig::identity(bounds),
+        decoded,
+        dispatch,
+    )
+    .await
+}
+
+#[cfg(feature = "unary")]
+/// Accept a unary POST or cacheable GET using the endpoint's compression
+/// configuration. For GET, the query carries the request coding and the
+/// response varies by `Accept-Encoding`.
+///
+/// # Errors
+///
+/// Returns HTTP framing or I/O failures, or a local response encoding error.
+pub async fn accept_unary_with_get_config<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &Limits,
+    get: unary::GetConfig<'_>,
+    decoded: &mut [u8],
+    dispatch: impl AsyncFnOnce(
+        Result<unary::Request<'_>, unary::RequestError>,
+        &mut UnaryBody<'_, 'io, R>,
+    ) -> Result<unary::WireResponse<'reply>, unary::ResponseError>,
+) -> Result<Server<'io, R, W>, UnaryError<R::Error>> {
     let (http, mut server) = receive_request(read, write, scratch).await?;
     let fields: Vec<_> = request_fields(&http).collect();
     let reply = if http.method == edge_http::Method::Get {
@@ -205,7 +237,7 @@ pub async fn accept_unary_with_get<'io, 'reply, R: Read, W: Write<Error = R::Err
         );
         let prepared = if empty {
             server.eof.set(true);
-            unary::Request::prepare_get(http.path, &fields, limits, bounds, decoded)
+            unary::Request::prepare_get_with_config(http.path, &fields, limits, get, decoded)
         } else {
             Err(unary::GetError::Body.into())
         };
@@ -213,11 +245,27 @@ pub async fn accept_unary_with_get<'io, 'reply, R: Read, W: Write<Error = R::Err
             Ok((request, bytes)) => (Ok(request), bytes),
             Err(error) => (Err(error), &[][..]),
         };
-        dispatch(request, &mut UnaryBody::Get(bytes)).await?
+        let coding = request
+            .as_ref()
+            .map_or(Encoding::IDENTITY, unary::Request::response_encoding);
+        dispatch(request, &mut UnaryBody::Get(bytes))
+            .await?
+            .compress_get(get.compression, coding, limits)?
     } else {
-        let request = unary::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+        let request = unary::Request::prepare_with_compression(
+            &http.method.to_string(),
+            http.path,
+            &fields,
+            limits,
+            get.compression,
+        );
+        let coding = request
+            .as_ref()
+            .map_or(Encoding::IDENTITY, unary::Request::response_encoding);
         let (input, _) = server.bodies();
-        dispatch(request, &mut UnaryBody::Post(input)).await?
+        dispatch(request, &mut UnaryBody::Post(input))
+            .await?
+            .compress(get.compression, coding, limits)?
     };
     send_unary(&mut server, reply).await?;
     Ok(server)
