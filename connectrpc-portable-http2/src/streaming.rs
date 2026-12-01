@@ -16,7 +16,7 @@ use connectrpc_portable::{
 use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 
-use crate::{Dial, Endpoint, Error, Rx, Tx};
+use crate::{Dial, Endpoint, Error, Pool, Rx, Tx};
 
 impl Endpoint<Server> {
     /// Wait for a stream that can be passed to generated streaming dispatch.
@@ -114,17 +114,44 @@ impl ClientTransport for Dial {
         request: WireRequest<'_>,
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
-        let (mut send, mut receive) = self
+        let stream = self
             .open_stream(request.path, request.headers())
             .map_err(BodyError::Transport)?;
-        exchange_head(
-            async { Ok(request.send(&mut send).await?) },
-            receive.receive_head(head),
-            stream_write_failed,
-        )
-        .await?;
-        Ok(receive)
+        download(stream, request, head).await
     }
+}
+
+impl<const N: usize> ClientTransport for &Pool<N> {
+    type Error = Error;
+    type Body<'a>
+        = Rx<Client>
+    where
+        Self: 'a;
+
+    async fn exchange<'a>(
+        &'a mut self,
+        request: WireRequest<'_>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Error>> {
+        let stream = self
+            .open_stream(request.path, request.headers())
+            .map_err(BodyError::Transport)?;
+        download(stream, request, head).await
+    }
+}
+
+async fn download(
+    (mut send, mut receive): (Tx<Client>, Rx<Client>),
+    request: WireRequest<'_>,
+    head: &mut ResponseHead<'_>,
+) -> Result<Rx<Client>, CallError<Error>> {
+    exchange_head(
+        async { Ok(request.send(&mut send).await?) },
+        receive.receive_head(head),
+        stream_write_failed,
+    )
+    .await?;
+    Ok(receive)
 }
 
 impl ClientStreamTransport for Dial {
@@ -137,17 +164,45 @@ impl ClientStreamTransport for Dial {
         source: &mut impl RequestBody<Error>,
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
-        let (mut send, mut receive) = self
+        let stream = self
             .open_stream(request.path(), request.headers())
             .map_err(BodyError::Transport)?;
-        exchange_head(
-            source.send(&mut send),
-            receive.receive_head(head),
-            stream_write_failed,
-        )
-        .await?;
-        Ok(receive)
+        upload(stream, source, head).await
     }
+}
+
+impl<const N: usize> ClientStreamTransport for &Pool<N> {
+    type Error = Error;
+    type Body<'a>
+        = Rx<Client>
+    where
+        Self: 'a;
+
+    async fn upload<'a>(
+        &'a mut self,
+        request: UploadRequest<'_>,
+        source: &mut impl RequestBody<Error>,
+        head: &mut ResponseHead<'_>,
+    ) -> Result<Self::Body<'a>, CallError<Error>> {
+        let stream = self
+            .open_stream(request.path(), request.headers())
+            .map_err(BodyError::Transport)?;
+        upload(stream, source, head).await
+    }
+}
+
+async fn upload(
+    (mut send, mut receive): (Tx<Client>, Rx<Client>),
+    source: &mut impl RequestBody<Error>,
+    head: &mut ResponseHead<'_>,
+) -> Result<Rx<Client>, CallError<Error>> {
+    exchange_head(
+        source.send(&mut send),
+        receive.receive_head(head),
+        stream_write_failed,
+    )
+    .await?;
+    Ok(receive)
 }
 
 #[cfg(any(feature = "grpc", feature = "grpc-web"))]

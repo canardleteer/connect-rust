@@ -8,11 +8,11 @@ use connectrpc_portable::{
         WireResponse,
     },
 };
-use h2_net::conn::Server;
+use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 
 use crate::{
-    Dial, Endpoint, Error, Rx, Tx, header_views,
+    Dial, Endpoint, Error, Pool, Rx, Tx, header_views,
     streaming::{body_write_failed, exchange_head},
 };
 
@@ -120,17 +120,40 @@ impl ClientTransport for Dial {
         request: WireRequest<'_>,
         response: &mut ResponseReceiver<'_, '_>,
     ) -> Result<(), CallError<Error>> {
-        let (mut send, mut receive) = self
+        let stream = self
             .open_stream(request.path, request.headers())
             .map_err(BodyError::Transport)?;
-        let (status, fields) = exchange_head(
-            write_body(&mut send, request.body),
-            async { receive.take_head().await.map_err(BodyError::Transport) },
-            body_write_failed,
-        )
-        .await?;
-        drop(send);
-        response.set_head(status, &header_views(&fields))?;
-        response.read(&mut receive).await
+        exchange(stream, request, response).await
     }
+}
+
+impl<const N: usize> ClientTransport for &Pool<N> {
+    type Error = Error;
+
+    async fn exchange(
+        &mut self,
+        request: WireRequest<'_>,
+        response: &mut ResponseReceiver<'_, '_>,
+    ) -> Result<(), CallError<Error>> {
+        let stream = self
+            .open_stream(request.path, request.headers())
+            .map_err(BodyError::Transport)?;
+        exchange(stream, request, response).await
+    }
+}
+
+async fn exchange(
+    (mut send, mut receive): (Tx<Client>, Rx<Client>),
+    request: WireRequest<'_>,
+    response: &mut ResponseReceiver<'_, '_>,
+) -> Result<(), CallError<Error>> {
+    let (status, fields) = exchange_head(
+        write_body(&mut send, request.body),
+        async { receive.take_head().await.map_err(BodyError::Transport) },
+        body_write_failed,
+    )
+    .await?;
+    drop(send);
+    response.set_head(status, &header_views(&fields))?;
+    response.read(&mut receive).await
 }

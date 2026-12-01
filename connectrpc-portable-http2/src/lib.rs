@@ -48,12 +48,14 @@ use http_net::OwnedRequestHead;
 
 #[cfg(feature = "grpc")]
 mod grpc;
+mod pool;
 mod setup;
 mod streaming;
 #[cfg(feature = "unary")]
 mod unary;
 #[cfg(all(feature = "grpc", feature = "unary"))]
 pub use grpc::GrpcUnaryError;
+pub use pool::{Pool, RegistrationError};
 pub use setup::{Driver, DriverError, SetupError, Socket};
 #[cfg(feature = "grpc-web")]
 mod web;
@@ -132,6 +134,9 @@ pub enum Error {
     /// All local stream slots are occupied.
     #[error("HTTP/2 exceeded the adapter's stream capacity")]
     Capacity,
+    /// The pool has no connection that can accept streams.
+    #[error("HTTP/2 pool has no available connection")]
+    NoConnection,
     /// The engine could not accept the supplied input.
     #[error("HTTP/2 input accepted {actual} of {expected} bytes")]
     Input { expected: usize, actual: usize },
@@ -663,6 +668,15 @@ impl Endpoint<Client> {
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
+        self.open_stream_fields(authority, path, &fields)
+    }
+
+    fn open_stream_fields(
+        &self,
+        authority: &str,
+        path: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let mut state = self.state.borrow_mut();
         if state.ended || state.slots.len() == STREAMS {
             return Err(TransportError::Io(Error::Capacity));
@@ -675,7 +689,7 @@ impl Endpoint<Client> {
                     scheme: Scheme::Http,
                     authority,
                     path,
-                    fields: &fields,
+                    fields,
                 },
                 false,
             )
