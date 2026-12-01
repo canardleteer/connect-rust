@@ -498,3 +498,8 @@ limits apply to decoded data, and unconfigured endpoints use identity.
 
 Enable the `gzip` feature to register the portable `GzipProvider`. It uses
 pure Rust DEFLATE and checks each gzip member before delivering the result.
+
+Enable `zstd` to register a `ZstdProvider::new(max_window_bytes)`. Set the
+window for the smallest workspace the peers can agree to use, and budget for
+both a decode window and the codec's block workspace. A frame that declares a
+larger window is rejected before the decoder allocates it.

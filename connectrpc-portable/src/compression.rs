@@ -399,3 +399,8 @@ mod tests {
 mod gzip;
 #[cfg(feature = "gzip")]
 pub use gzip::GzipProvider;
+
+#[cfg(feature = "zstd")]
+mod zstd;
+#[cfg(feature = "zstd")]
+pub use zstd::ZstdProvider;
