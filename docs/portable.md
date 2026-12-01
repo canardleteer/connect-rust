@@ -474,3 +474,8 @@ Use separate request and response payload bounds as for Connect. Binary
 gRPC-Web uses identity encoding and completes each response with a body
 trailer carrying gRPC status and application metadata. Clients also accept
 status fields in the response headers when the response body is empty.
+
+Enable the portable runtime's `json` feature and generate the consumer's
+ProtoJSON codecs to use `application/grpc-web+json`. Select the codec through
+the generated client's call options. A Protobuf-only server rejects JSON
+media at request negotiation.

@@ -31,7 +31,7 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> bidirectional::ClientTranspo
         &'a self,
         request: UploadRequest<'_>,
     ) -> Result<(Self::Send<'a>, Self::Receive<'a>), CallError<Self::Error>> {
-        let headers = RequestHeaders::new(request.codec(), request.timeout(), request.headers())?;
+        let headers = RequestHeaders::new(request.codec(), request.timeout(), request.headers());
         let (send, receive) = self
             .0
             .start(
@@ -60,7 +60,7 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientTransport
         request: streaming::WireRequest<'_>,
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Self::Error>> {
-        let headers = RequestHeaders::new(request.codec(), request.timeout, request.headers())?;
+        let headers = RequestHeaders::new(request.codec(), request.timeout, request.headers());
         let (mut send, receive) = self
             .0
             .start(
@@ -120,7 +120,7 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> unary::ClientTransport
         request: unary::WireRequest<'_>,
         response: &mut unary::ResponseReceiver<'_, '_>,
     ) -> Result<(), unary::CallError<Self::Error>> {
-        let headers = RequestHeaders::new(request.codec(), request.timeout, request.headers())?;
+        let headers = RequestHeaders::new(request.codec(), request.timeout, request.headers());
         let length = request.body.len() as u64 + 5;
         let (mut send, mut receive) = self
             .0

@@ -60,7 +60,7 @@ impl bidirectional::ClientTransport for GrpcWebDial {
     ) -> Result<(Tx<Client>, GrpcWebRx), CallError<Error>> {
         self.open_call(
             request.path(),
-            RequestHeaders::new(request.codec(), request.timeout(), request.headers())?,
+            RequestHeaders::new(request.codec(), request.timeout(), request.headers()),
         )
     }
 }
@@ -76,7 +76,7 @@ impl ClientTransport for GrpcWebDial {
     ) -> Result<Self::Body<'a>, CallError<Error>> {
         let (mut send, mut read) = self.open_call(
             request.path,
-            RequestHeaders::new(request.codec(), request.timeout, request.headers())?,
+            RequestHeaders::new(request.codec(), request.timeout, request.headers()),
         )?;
         let (status, fields) = exchange_head(
             async { Ok(request.send(&mut send).await?) },
@@ -123,7 +123,7 @@ impl unary::ClientTransport for GrpcWebDial {
         let (mut send, mut read) = self
             .open_call(
                 request.path,
-                RequestHeaders::new(request.codec(), request.timeout, request.headers())?,
+                RequestHeaders::new(request.codec(), request.timeout, request.headers()),
             )
             .map_err(grpc_web::unary_fault)?;
         let (limits, _) = response.framed_buffer();

@@ -144,9 +144,7 @@ impl<W: ResponseSink> Response<W> {
         }
         let fields: Vec<_> = core::iter::once(Header::new(
             "content-type",
-            content_type(self.codec)
-                .map_err(|_| TransportError::Canceled)?
-                .as_bytes(),
+            content_type(self.codec).as_bytes(),
         ))
         .chain(metadata.filter(|field| !grpc_status::reserved(field.name)))
         .collect();

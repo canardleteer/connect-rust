@@ -21,23 +21,26 @@ pub use unary::{UnaryError, receive_unary, send_unary_request, unary_fault};
 pub(crate) const TRAILER: u8 = 0x80;
 const PROTO: &str = "application/grpc-web+proto";
 
-const MEDIA_TYPES: &[(&str, Codec)] = &[(PROTO, Codec::Proto)];
+#[cfg(feature = "json")]
+const JSON: &str = "application/grpc-web+json";
 
-fn content_type(codec: Codec) -> Result<&'static str, ProtocolError> {
-    MEDIA_TYPES
-        .iter()
-        .find_map(|&(media, known)| (known == codec).then_some(media))
-        .ok_or(ProtocolError::UnexpectedCodec)
+fn content_type(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Proto => PROTO,
+        #[cfg(feature = "json")]
+        Codec::Json => JSON,
+    }
 }
 
 fn media(value: Option<&str>) -> Result<Codec, ProtocolError> {
-    if has_media(value, "application/grpc-web") {
+    if has_media(value, PROTO) || has_media(value, "application/grpc-web") {
         return Ok(Codec::Proto);
     }
-    MEDIA_TYPES
-        .iter()
-        .find_map(|&(media, codec)| has_media(value, media).then_some(codec))
-        .ok_or(ProtocolError::ContentType)
+    #[cfg(feature = "json")]
+    if has_media(value, JSON) {
+        return Ok(Codec::Json);
+    }
+    Err(ProtocolError::ContentType)
 }
 
 fn check_identity(fields: &[Header<'_>]) -> Result<(), ProtocolError> {
@@ -58,14 +61,14 @@ impl<'a> RequestHeaders<'a> {
         codec: Codec,
         timeout: Option<Timeout>,
         fields: impl Iterator<Item = Header<'a>>,
-    ) -> Result<Self, ProtocolError> {
-        Ok(Self {
-            media: content_type(codec)?,
+    ) -> Self {
+        Self {
+            media: content_type(codec),
             timeout: timeout.map(grpc_status::format_timeout),
             fields: fields
                 .filter(|field| !grpc_status::reserved(field.name))
                 .collect(),
-        })
+        }
     }
 
     /// The actual wire headers, including the translated deadline.
@@ -191,3 +194,7 @@ impl Rejection {
         }
     }
 }
+
+#[cfg(all(test, not(feature = "json")))]
+#[path = "grpc_web/tests.rs"]
+mod tests;
