@@ -383,7 +383,7 @@ impl<R: Role> State<R> {
                     end_stream,
                     ..
                 } => {
-                    if slots.len() == STREAMS {
+                    if self.closing || slots.len() == STREAMS {
                         self.engine.reset(stream, ErrorCode::REFUSED_STREAM);
                     } else {
                         let mut slot = Slot::new(stream);
@@ -472,12 +472,28 @@ impl<R: Role> State<R> {
                         wake(&mut slot.writer);
                     }
                 }
-                Event::GoAway { .. } => self.closing = true,
+                Event::GoAway { .. } => {
+                    self.closing = true;
+                    wake(&mut self.acceptor);
+                }
                 _ => {}
             }
         }
         Ok(())
     }
+}
+
+/// Admission and transport state for a client or server endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lifecycle {
+    /// The peer has yet to acknowledge the initial SETTINGS.
+    Handshaking,
+    /// The SETTINGS exchange has progressed far enough for pool admission.
+    Ready,
+    /// A local shutdown or peer GOAWAY has stopped admission.
+    Draining,
+    /// The socket owner has disconnected the endpoint.
+    Closed,
 }
 
 /// Shared connection state. Each method releases its borrow before yielding.
@@ -506,6 +522,26 @@ impl<R: Role> Endpoint<R> {
                 stats: Stats::default(),
             })),
         }
+    }
+
+    /// Report whether the endpoint can admit new calls or is retiring.
+    /// Individual streams remain subject to local and peer limits.
+    pub fn lifecycle(&self) -> Lifecycle {
+        let state = self.state.borrow();
+        if state.ended {
+            Lifecycle::Closed
+        } else if state.closing {
+            Lifecycle::Draining
+        } else if state.engine.settings_acked() {
+            Lifecycle::Ready
+        } else {
+            Lifecycle::Handshaking
+        }
+    }
+
+    /// Whether the connection is ready for pool admission.
+    pub fn is_ready(&self) -> bool {
+        self.lifecycle() == Lifecycle::Ready
     }
 
     /// Register the driver waker for output and receive-credit changes.
@@ -679,7 +715,10 @@ impl Endpoint<Client> {
         fields: &[(&str, &[u8])],
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let mut state = self.state.borrow_mut();
-        if state.ended || state.slots.len() == STREAMS {
+        if state.ended || state.closing {
+            return Err(TransportError::Io(Error::NoConnection));
+        }
+        if state.slots.len() == STREAMS {
             return Err(TransportError::Io(Error::Capacity));
         }
         let id = state
@@ -739,7 +778,7 @@ impl Endpoint<Server> {
                     return Poll::Ready(Some((head, rx, tx)));
                 }
             }
-            if state.ended || state.engine.is_done() {
+            if state.ended || state.closing || state.engine.is_done() {
                 return Poll::Ready(None);
             }
             watch(&mut state.acceptor, cx);

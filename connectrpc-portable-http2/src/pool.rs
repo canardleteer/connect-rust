@@ -91,9 +91,9 @@ impl<const N: usize> Pool<N> {
                 Err(TransportError::Io(Error::Capacity | Error::Engine(SendError::Busy))) => {
                     unavailable = Error::Capacity;
                 }
-                Err(TransportError::Io(Error::Engine(
-                    SendError::Closed | SendError::GoingAway,
-                ))) => {}
+                Err(TransportError::Io(
+                    Error::Engine(SendError::Closed | SendError::GoingAway) | Error::NoConnection,
+                )) => {}
                 Err(error) => return Err(error),
             }
         }

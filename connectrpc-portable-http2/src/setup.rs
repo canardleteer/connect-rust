@@ -107,17 +107,6 @@ impl Dial {
     }
 }
 
-impl Endpoint<Client> {
-    /// Whether the handshake finished and the connection can accept calls.
-    /// Individual streams are still subject to local and peer limits.
-    pub fn is_ready(&self) -> bool {
-        let state = self.state.borrow();
-        // h2-net requires non-ACK SETTINGS as the first server frame and
-        // validates it before processing the ACK for our initial SETTINGS.
-        state.engine.settings_acked() && !state.ended && !state.closing
-    }
-}
-
 impl<S: Socket> Driver<S> {
     /// Drive the connection until it ends. Cancellation drops the socket.
     pub async fn run(mut self) -> Result<(), DriverError<S::Error>> {
