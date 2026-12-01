@@ -1,4 +1,9 @@
+#[cfg(feature = "json")]
+use alloc::vec::Vec;
+
 use buffa::{DecodeError, HasMessageView, view::MessageView};
+#[cfg(feature = "json")]
+use serde_json_slice::{EncodeError, Write};
 
 #[cfg(any(feature = "unary", feature = "json"))]
 use crate::protocol::JSON;
@@ -167,7 +172,7 @@ pub enum JsonError {
 
 #[cfg(feature = "json")]
 pub(crate) struct JsonCodec<M> {
-    serialize: fn(&M) -> Result<alloc::vec::Vec<u8>, serde_json::Error>,
+    serialize: fn(&M, &mut JsonStaging) -> Result<(), EncodeError>,
     deserialize: fn(&[u8]) -> Result<M, serde_json::Error>,
 }
 
@@ -178,7 +183,7 @@ impl<M> JsonCodec<M> {
         M: serde::Serialize + serde::de::DeserializeOwned,
     {
         Self {
-            serialize: serde_json::to_vec,
+            serialize: |message, output| serde_json_slice::to_writer(output, message),
             deserialize: |input| serde_json::from_slice(input),
         }
     }
@@ -193,17 +198,57 @@ impl<M> JsonCodec<M> {
         output: &mut [u8],
         limit: usize,
     ) -> Result<usize, JsonError> {
-        let bytes = (self.serialize)(message).map_err(JsonError::Encode)?;
-        let needed = bytes.len();
+        let capacity = output.len();
+        let mut staging = JsonStaging {
+            bytes: Vec::new(),
+            capacity: limit.min(capacity),
+            needed: 0,
+        };
+        (self.serialize)(message, &mut staging)
+            .map_err(|error| JsonError::Encode(serde::ser::Error::custom(error)))?;
+        let needed = staging.needed;
         if needed > limit {
             return Err(JsonError::WireLimit { needed, limit });
         }
-        let capacity = output.len();
         let destination = output
             .get_mut(..needed)
             .ok_or(JsonError::OutputTooSmall { needed, capacity })?;
-        destination.copy_from_slice(&bytes);
+        destination.copy_from_slice(&staging.bytes);
         Ok(needed)
+    }
+}
+
+#[cfg(feature = "json")]
+struct JsonStaging {
+    bytes: Vec<u8>,
+    capacity: usize,
+    needed: usize,
+}
+
+#[cfg(feature = "json")]
+impl Write for JsonStaging {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
+        self.needed = self
+            .needed
+            .checked_add(bytes.len())
+            .ok_or(EncodeError::BufferFull)?;
+        // Keep counting after the message outgrows the staging budget.
+        if self.needed > self.capacity {
+            return Ok(());
+        }
+        if self.needed > self.bytes.capacity() {
+            let new_capacity = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(self.needed)
+                .min(self.capacity);
+            self.bytes
+                .try_reserve_exact(new_capacity - self.bytes.len())
+                .map_err(|_| serde::ser::Error::custom("could not allocate ProtoJSON staging"))?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
     }
 }
 
@@ -211,7 +256,7 @@ impl<M> JsonCodec<M> {
 mod tests {
     use alloc::{format, string::ToString};
 
-    use buffa_types::google::protobuf::{Int64Value, StringValue, Struct};
+    use buffa_types::google::protobuf::{Int64Value, StringValue, Struct, Timestamp};
 
     use super::*;
 
@@ -261,6 +306,20 @@ mod tests {
         assert_eq!(output, [0xff; 18]);
         assert_eq!(codec.encode(&message, &mut output, 18).unwrap(), 18);
         assert_eq!(output, *br#""9007199254740993""#);
+    }
+
+    #[test]
+    fn serialization_errors_keep_the_encode_variant_and_leave_output_untouched() {
+        let input = Timestamp {
+            seconds: i64::MAX,
+            ..Default::default()
+        };
+        let mut output = [0xff; 1];
+        assert!(matches!(
+            JsonCodec::new().encode(&input, &mut output, 0),
+            Err(JsonError::Encode(error)) if error.is_data()
+        ));
+        assert_eq!(output, [0xff; 1]);
     }
 
     #[test]
