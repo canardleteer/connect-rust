@@ -1,7 +1,7 @@
 # Portable Connect RPC
 
 `connectrpc-portable` provides Connect clients and servers for
-Rust 1.100 targets with `core` and `alloc`. It uses identity encoding and
+Rust 1.100 targets with `core` and `alloc`. It uses identity encoding by default and
 supports binary protobuf and optional message ProtoJSON. The HTTP adapter
 supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
 serve a call in one task with a handler that borrows local state.
@@ -13,7 +13,7 @@ server-streaming and client-streaming clients and servers.
 `streaming`. A build without RPC features exposes binary codecs, scratch
 storage, limits, and status types. The `json` feature adds ProtoJSON message support.
 Connect status bodies and terminal responses use JSON in all profiles.
-The portable HTTP profile uses identity encoding. HTTP/1.1 adapters can opt
+The portable HTTP profile defaults to identity encoding. HTTP/1.1 adapters can opt
 into cacheable GET for side-effect-free unary methods. The caller supplies
 the socket and any TLS setup.
 
@@ -313,7 +313,7 @@ resets that stream and releases its storage so the other stream can progress.
 
 ### Native gRPC over HTTP/2
 
-Enable the HTTP/2 adapter's `grpc` feature for uncompressed protobuf over
+Enable the HTTP/2 adapter's `grpc` feature for protobuf over
 cleartext HTTP/2. Use `GrpcDial::new(authority)` as the generated client's
 transport and drive its endpoint as above. Accept server calls with
 `accept_grpc()`. With the `unary` feature, use `dispatch_unary` to read one
@@ -395,7 +395,7 @@ response message.
 
 Add `connectrpc-portable-http1` alongside the portable runtime and select the
 generated bidirectional feature. The adapter uses cleartext HTTP/1.1, identity
-encoding and one connection per call. Binary protobuf and ProtoJSON share the
+encoding by default and one connection per call. Binary protobuf and ProtoJSON share the
 same transport. The hosted workspace and the adapter declare their own MSRVs.
 
 Pass connected `embedded_io_async::Read` and `Write` halves, the Host authority,
@@ -471,7 +471,7 @@ separately. Half-close HTTP/1.1 bidirectional uploads before consuming
 successful replies. HTTP/2 supports half-duplex and full-duplex calls.
 
 Use separate request and response payload bounds as for Connect. Binary
-gRPC-Web uses identity encoding and completes each response with a body
+gRPC-Web defaults to identity encoding and completes each response with a body
 trailer carrying gRPC status and application metadata. Clients also accept
 status fields in the response headers when the response body is empty.
 
@@ -479,3 +479,19 @@ Enable the portable runtime's `json` feature and generate the consumer's
 ProtoJSON codecs to use `application/grpc-web+json`. Select the codec through
 the generated client's call options. A Protobuf-only server rejects JSON
 media at request negotiation.
+
+### Portable message compression
+
+Configure an endpoint with `connectrpc_portable::compression::CompressionConfig` to
+register application codecs. Providers write into bounded slices and must bound
+their internal working storage. Register codecs in advertised preference order,
+and use `set_request_encoding` to select the outgoing client coding. Configure
+the client with `with_compression` and prepare server calls with the
+compression-aware adapter entry points. The existing generated RPC methods
+accept both configured and identity clients.
+
+Compression applies to Connect POST bodies and to individual Connect, native
+gRPC, and binary gRPC-Web messages. The default compression threshold is 1,024
+encoded bytes. Compressed input and output have independent request and response
+wire budgets of 8 KiB by default. The existing request, response, and status
+limits apply to decoded data, and unconfigured endpoints use identity.

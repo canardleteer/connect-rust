@@ -38,6 +38,8 @@ use crate::{
 };
 
 const HEADER_SIZE: usize = 5;
+use crate::compression::{Encoding, storage};
+
 const COMPRESSED: u8 = 0x01;
 const END_STREAM: u8 = 0x02;
 
@@ -167,6 +169,23 @@ impl Direction {
     }
 }
 
+/// Send one already encoded framed request and close its HTTP body.
+pub async fn send_framed_request<W: BodyWrite>(
+    body: &mut W,
+    payload: &[u8],
+    coding: Encoding,
+    limits: &Limits,
+) -> Result<(), EnvelopeError<W::Error>> {
+    let mut writer = EnvelopeWriter::new(Direction::Request);
+    if coding.name().is_some() {
+        let _ = wire_length(payload.len(), coding.wire_limit)?;
+        writer.write_message(body, payload, COMPRESSED).await?;
+    } else {
+        writer.message(body, payload, limits).await?;
+    }
+    writer.finish_request(body).await
+}
+
 /// One complete envelope from the peer.
 #[derive(Debug)]
 pub enum Frame<'a> {
@@ -235,6 +254,7 @@ pub struct EnvelopeReader {
     direction: Direction,
     state: State,
     message_flags_only: bool,
+    coding: Encoding,
     #[cfg(feature = "grpc-web")]
     grpc_web: bool,
 }
@@ -246,6 +266,7 @@ impl EnvelopeReader {
             direction,
             state: State::Open,
             message_flags_only: false,
+            coding: Encoding::IDENTITY,
             #[cfg(feature = "grpc-web")]
             grpc_web: false,
         }
@@ -258,6 +279,7 @@ impl EnvelopeReader {
             direction,
             state: State::Open,
             message_flags_only: true,
+            coding: Encoding::IDENTITY,
             #[cfg(feature = "grpc-web")]
             grpc_web: false,
         }
@@ -269,6 +291,13 @@ impl EnvelopeReader {
             grpc_web: true,
             ..Self::messages(Direction::Response)
         }
+    }
+
+    /// Decode frames that use the declared content coding.
+    #[must_use]
+    pub const fn with_encoding(mut self, coding: Encoding) -> Self {
+        self.coding = coding;
+        self
     }
 
     fn with_message_flags_only(mut self, enabled: bool) -> Self {
@@ -329,26 +358,25 @@ impl EnvelopeReader {
             return Ok(None);
         }
         let [flags, a, b, c, d] = header;
+        let compressed = flags & COMPRESSED != 0;
+        let flags = flags & !COMPRESSED;
+        if compressed && self.coding.name().is_none() {
+            return Err(EnvelopeError::Compression);
+        }
+        let length = u32::from_be_bytes([a, b, c, d]) as usize;
         #[cfg(feature = "grpc-web")]
         if self.grpc_web && flags == crate::grpc_web::TRAILER {
-            let length = u32::from_be_bytes([a, b, c, d]) as usize;
             let limit = crate::grpc_web::trailer_limit(limits);
-            if length > limit {
-                return Err(BodyError::Limit(limit).into());
-            }
-            let mut payload = alloc::vec![0; length];
-            if !fill(body, &mut payload).await? {
-                return Err(EnvelopeError::Truncated);
-            }
+            let mut payload = storage(if compressed { limit } else { length.min(limit) })
+                .map_err(BodyError::from)?;
+            let payload =
+                read_payload(body, &mut payload, self.coding, compressed, length, limit).await?;
             if body.read(&mut [0]).await.map_err(BodyError::Transport)? != 0 {
                 return Err(EnvelopeError::AfterEnd);
             }
-            let end = crate::grpc_web::decode_trailer(&payload, limits)?;
+            let end = crate::grpc_web::decode_trailer(payload, limits)?;
             self.state = State::Finished;
             return Ok(Some(Frame::End(end)));
-        }
-        if flags & COMPRESSED != 0 {
-            return Err(EnvelopeError::Compression);
         }
         if self.message_flags_only && flags != 0 {
             return Err(EnvelopeError::MessageFlags);
@@ -360,22 +388,12 @@ impl EnvelopeReader {
         if terminal && self.direction == Direction::Request {
             return Err(EnvelopeError::UnexpectedEnd);
         }
-        let length = u32::from_be_bytes([a, b, c, d]) as usize;
         let limit = if terminal {
             limits.max_error_bytes
         } else {
             self.direction.message_limit(limits)
         };
-        if length > limit {
-            return Err(BodyError::Limit(limit).into());
-        }
-        let capacity = receive.len();
-        let payload = receive
-            .get_mut(..length)
-            .ok_or(BodyError::OutputTooSmall(capacity))?;
-        if !fill(body, payload).await? {
-            return Err(EnvelopeError::Truncated);
-        }
+        let payload = read_payload(body, receive, self.coding, compressed, length, limit).await?;
         if terminal {
             let end = EndStream::decode(payload, limits)?;
             self.state = State::Finished;
@@ -385,6 +403,38 @@ impl EnvelopeReader {
             Ok(Some(Frame::Message(payload)))
         }
     }
+}
+
+async fn read_payload<'a, R: BodyRead>(
+    body: &mut R,
+    receive: &'a mut [u8],
+    coding: Encoding,
+    compressed: bool,
+    length: usize,
+    limit: usize,
+) -> Result<&'a [u8], EnvelopeError<R::Error>> {
+    let wire_limit = if compressed { coding.wire_limit } else { limit };
+    if length > wire_limit {
+        return Err(BodyError::Limit(wire_limit).into());
+    }
+    if compressed && length != 0 {
+        let mut wire = storage(length).map_err(BodyError::from)?;
+        if !fill(body, &mut wire).await? {
+            return Err(EnvelopeError::Truncated);
+        }
+        let expanded = coding
+            .expand(&wire, receive, limit)
+            .map_err(BodyError::from)?;
+        return Ok(&receive[..expanded]);
+    }
+    let capacity = receive.len();
+    let payload = receive
+        .get_mut(..length)
+        .ok_or(BodyError::OutputTooSmall(capacity))?;
+    if !fill(body, payload).await? {
+        return Err(EnvelopeError::Truncated);
+    }
+    Ok(payload)
 }
 
 async fn fill<R: BodyRead>(
@@ -416,6 +466,7 @@ async fn fill<R: BodyRead>(
 pub struct EnvelopeWriter {
     direction: Direction,
     state: State,
+    coding: Encoding,
 }
 
 impl EnvelopeWriter {
@@ -424,7 +475,15 @@ impl EnvelopeWriter {
         Self {
             direction,
             state: State::Open,
+            coding: Encoding::IDENTITY,
         }
+    }
+
+    /// Apply this coding to outgoing messages at the configured threshold.
+    #[must_use]
+    pub const fn with_encoding(mut self, coding: Encoding) -> Self {
+        self.coding = coding;
+        self
     }
 
     /// Write and flush one encoded message without finishing the HTTP body.
@@ -440,9 +499,22 @@ impl EnvelopeWriter {
         limits: &Limits,
     ) -> Result<(), EnvelopeError<W::Error>> {
         self.require_open()?;
-        let length = wire_length(payload.len(), self.direction.message_limit(limits))?;
+        let _ = wire_length(payload.len(), self.direction.message_limit(limits))?;
+        let compressed = self.coding.compress(payload).map_err(BodyError::from)?;
+        let flags = if compressed.is_some() { COMPRESSED } else { 0 };
+        self.write_message(body, compressed.as_deref().unwrap_or(payload), flags)
+            .await
+    }
+
+    async fn write_message<W: BodyWrite>(
+        &mut self,
+        body: &mut W,
+        payload: &[u8],
+        flags: u8,
+    ) -> Result<(), EnvelopeError<W::Error>> {
+        let length = wire_length(payload.len(), u32::MAX as usize)?;
         self.state = State::Interrupted;
-        write_frame(body, 0, length, payload).await?;
+        write_frame(body, flags, length, payload).await?;
         body.flush().await.map_err(BodyError::Transport)?;
         self.state = State::Open;
         Ok(())

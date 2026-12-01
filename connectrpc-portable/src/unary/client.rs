@@ -7,9 +7,10 @@ use super::JsonError;
 use super::{CallOptions, Codec, Decoded, GetError, GetLimits, Method, ProtocolError, get};
 use crate::{
     Code, Header, Limits, MetadataError, ReplyMetadata, Status, Timeout, binary,
+    compression::{CompressionConfig, CompressionError, Encoding, IDENTITY},
     metadata::{reserved, strip_prefix, validate_custom},
-    protocol::{JSON, check_encoding, check_path, has_media, header},
-    transport::{BodyError, BodyRead, read_body},
+    protocol::{JSON, check_path, has_media, header},
+    transport::{BodyError, BodyRead},
 };
 
 /// Caller-provided storage for a unary client call.
@@ -34,6 +35,8 @@ pub struct WireRequest<'a> {
     timeout_text: Option<&'a str>,
     metadata: &'a [Header<'a>],
     is_get: bool,
+    pub(crate) encoding: Encoding,
+    pub(crate) compression: &'a CompressionConfig,
 }
 
 impl WireRequest<'_> {
@@ -42,12 +45,28 @@ impl WireRequest<'_> {
         self.codec
     }
 
-    /// All Connect headers, including identity encoding negotiation.
+    /// Compression selected for the outgoing request.
+    pub const fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// Codecs accepted in the response.
+    pub fn accept_encoding(&self) -> &str {
+        self.compression.accept_encoding()
+    }
+
+    /// All Connect headers, including compression negotiation.
     pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
         [
             (!self.is_get)
                 .then(|| Header::new("content-type", self.codec.content_type().as_bytes())),
-            Some(Header::new("accept-encoding", b"identity")),
+            Some(Header::new(
+                "accept-encoding",
+                self.accept_encoding().as_bytes(),
+            )),
+            self.encoding
+                .name()
+                .map(|name| Header::new("content-encoding", name.as_bytes())),
             (!self.is_get).then_some(Header::new("connect-protocol-version", b"1")),
         ]
         .into_iter()
@@ -77,6 +96,8 @@ impl<'a> WireRequest<'a> {
             timeout_text,
             metadata: options.headers,
             is_get,
+            encoding: Encoding::IDENTITY,
+            compression: &IDENTITY,
         };
         limits.check_headers(request.headers())?;
         for field in options.headers {
@@ -119,6 +140,9 @@ pub trait GetTransport: ClientTransport {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CallError<E> {
+    /// The request could not be compressed within its limit.
+    #[error(transparent)]
+    Compression(#[from] CompressionError),
     /// The procedure or query target could not be used for GET.
     #[error(transparent)]
     Get(#[from] GetError),
@@ -167,12 +191,24 @@ pub struct Reply<'a, M: HasMessageView> {
 pub struct Client<T> {
     transport: T,
     limits: Limits,
+    compression: CompressionConfig,
 }
 
 impl<T> Client<T> {
     /// Construct a portable client.
     pub fn new(transport: T, limits: Limits) -> Self {
-        Self { transport, limits }
+        Self {
+            transport,
+            limits,
+            compression: CompressionConfig::new(),
+        }
+    }
+
+    /// Enable the supplied compression configuration for POST calls.
+    #[must_use]
+    pub fn with_compression(mut self, compression: CompressionConfig) -> Self {
+        self.compression = compression;
+        self
     }
 
     /// Recover the adapter.
@@ -211,9 +247,19 @@ impl<T: ClientTransport> Client<T> {
             buffers.send,
             buffers.size_cache,
         )?;
-        request.body = &buffers.send[..written];
+        let encoding = self.compression.encode_request();
+        let compressed = encoding.compress(&buffers.send[..written])?;
+        request.body = compressed.as_deref().unwrap_or(&buffers.send[..written]);
+        request.compression = &self.compression;
+        if compressed.is_some() {
+            request.encoding = encoding;
+        }
+        self.limits
+            .check_headers(request.headers())
+            .map_err(ProtocolError::from)?;
 
         let mut response = ResponseReceiver::new(&self.limits, buffers.receive, options.codec);
+        response.compression = &self.compression;
         self.transport.exchange(request, &mut response).await?;
         response.complete(method)
     }
@@ -305,6 +351,8 @@ pub struct ResponseReceiver<'limits, 'receive> {
     codec: Codec,
     head: Option<ReplyHead>,
     length: Option<usize>,
+    compression: &'limits CompressionConfig,
+    encoding: Encoding,
 }
 
 impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
@@ -315,7 +363,14 @@ impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
             codec,
             head: None,
             length: None,
+            compression: &IDENTITY,
+            encoding: Encoding::IDENTITY,
         }
+    }
+
+    /// Resolve the received coding for a framed adapter.
+    pub fn decode_encoding(&self, name: Option<&str>) -> Result<Encoding, ProtocolError> {
+        self.compression.decode(name, false)
     }
 
     /// Bounds and storage for an adapter that reads its own message framing.
@@ -370,7 +425,9 @@ impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
             return Err(ProtocolError::ResponseState);
         }
         self.limits.check_headers(headers.iter().copied())?;
-        check_encoding(headers, "content-encoding")?;
+        self.encoding = self
+            .compression
+            .decode(header(headers, "content-encoding")?, false)?;
         let content_type = header(headers, "content-type")?;
         if status == 200 && Codec::from_content_type(content_type)? != self.codec {
             return Err(ProtocolError::UnexpectedCodec);
@@ -412,7 +469,7 @@ impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
         } else {
             self.limits.max_error_bytes
         };
-        self.length = Some(read_body(reader, self.output, limit).await?);
+        self.length = Some(self.encoding.read_bare(reader, self.output, limit).await?);
         Ok(())
     }
 }
@@ -705,13 +762,7 @@ mod tests {
     fn adapter_must_report_a_complete_response() {
         let limits = Limits::default();
         let mut output = [0; 8];
-        let mut receiver = ResponseReceiver {
-            limits: &limits,
-            output: &mut output,
-            codec: Codec::Proto,
-            head: None,
-            length: None,
-        };
+        let mut receiver = ResponseReceiver::new(&limits, &mut output, Codec::Proto);
         let headers = [Header::new("content-type", b"application/proto")];
         assert!(matches!(
             ready(receiver.read(&mut Fragmented(b""))),

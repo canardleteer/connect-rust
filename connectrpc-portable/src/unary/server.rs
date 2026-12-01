@@ -1,4 +1,7 @@
-use alloc::string::ToString;
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::{future::Future, ops::AsyncFnOnce};
 
 use buffa::{DecodeError, HasMessageView, Message, SizeCache, ViewEncode};
@@ -9,9 +12,10 @@ use super::{Codec, Decoded, GetError, GetLimits, Method, ProtocolError, Response
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, MiddlewareError, ReplyMetadata, RequestContext,
     Status, Timeout, binary,
+    compression::{CompressionConfig, CompressionError, Encoding, IDENTITY},
     metadata::{reserved, validate_custom},
     protocol::{JSON, PROTO, check_encoding, check_path, header, request_timeout},
-    transport::{BodyError, BodyRead, read_body},
+    transport::{BodyError, BodyRead},
 };
 
 /// Typed middleware around a generated unary handler.
@@ -71,6 +75,8 @@ pub struct Request<'a> {
     timeout: Option<Timeout>,
     codec: Codec,
     is_get: bool,
+    decode: Encoding,
+    encode: Encoding,
     context: Option<&'a RequestContext<'a>>,
 }
 
@@ -87,12 +93,26 @@ impl<'a> Request<'a> {
         headers: &'a [Header<'a>],
         limits: &'a Limits,
     ) -> Result<Self, RequestError> {
+        Self::prepare_with_compression(method, path, headers, limits, &IDENTITY)
+    }
+
+    /// Prepare a unary POST with the endpoint's compression configuration.
+    pub fn prepare_with_compression(
+        method: &str,
+        path: &'a str,
+        headers: &'a [Header<'a>],
+        limits: &'a Limits,
+        compression: &CompressionConfig,
+    ) -> Result<Self, RequestError> {
         if method != "POST" {
             return Err(RequestError::Method);
         }
-        Self::prepare_fields(path, headers, limits, false, || {
+        let mut request = Self::prepare_fields(path, headers, limits, false, || {
             Codec::from_content_type(header(headers, "content-type")?)
-        })
+        })?;
+        (request.decode, request.encode) =
+            compression.prepare(headers, "content-encoding", "accept-encoding")?;
+        Ok(request)
     }
 
     /// Prepare a protobuf request with framing and wire headers handled by its adapter.
@@ -163,7 +183,9 @@ impl<'a> Request<'a> {
             .check_headers(headers.iter().copied())
             .map_err(ProtocolError::from)?;
         let codec = codec()?;
-        check_encoding(headers, "content-encoding")?;
+        if is_get {
+            check_encoding(headers, "content-encoding")?;
+        }
         let timeout = request_timeout(headers)?;
         Self::from_validated_head(path, headers, limits, is_get, codec, timeout)
     }
@@ -194,6 +216,8 @@ impl<'a> Request<'a> {
             codec,
             is_get,
             context: None,
+            decode: Encoding::IDENTITY,
+            encode: Encoding::IDENTITY,
         })
     }
 
@@ -278,8 +302,16 @@ impl<'a> Request<'a> {
         reader: &mut R,
         output: &'body mut [u8],
     ) -> Result<&'body [u8], BodyError<R::Error>> {
-        let length = read_body(reader, output, self.limits.max_request_bytes).await?;
+        let length = self
+            .decode
+            .read_bare(reader, output, self.limits.max_request_bytes)
+            .await?;
         Ok(&output[..length])
+    }
+
+    /// Response coding negotiated from the request head.
+    pub const fn response_encoding(&self) -> Encoding {
+        self.encode
     }
 
     /// Decode the complete request body with the procedure's codec.
@@ -604,6 +636,8 @@ impl RequestError {
                 media: None,
                 metadata: Metadata::default(),
                 allow_post: matches!(self, Self::Method | Self::Get(GetError::Ineligible)),
+                compressed: None,
+                accept_encoding: None,
             }
         };
         limits.check_headers(response.headers())?;
@@ -669,6 +703,8 @@ impl<M> Response<M> {
                     media: Some(media),
                     metadata,
                     allow_post: false,
+                    compressed: None,
+                    accept_encoding: None,
                 };
                 limits.check_headers(response.headers())?;
                 let written = encode(&message, output)?;
@@ -688,6 +724,9 @@ impl<M> Response<M> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResponseError {
+    /// The reply could not be compressed within its limit.
+    #[error(transparent)]
+    Compression(#[from] CompressionError),
     /// The response does not fit the header budget.
     #[error(transparent)]
     Metadata(#[from] MetadataError),
@@ -717,6 +756,8 @@ pub struct WireResponse<'a> {
     media: Option<&'static str>,
     metadata: Metadata,
     allow_post: bool,
+    compressed: Option<(&'static str, Vec<u8>)>,
+    accept_encoding: Option<String>,
 }
 
 impl<'a> WireResponse<'a> {
@@ -745,12 +786,41 @@ impl<'a> WireResponse<'a> {
             media: (length != 0).then_some(JSON),
             metadata,
             allow_post: false,
+            compressed: None,
+            accept_encoding: None,
         }
     }
 
     /// The response's content type, if present.
     pub const fn content_type(&self) -> Option<&'static str> {
         self.media
+    }
+
+    /// Apply the negotiated coding before emitting the response head.
+    pub fn compress(
+        mut self,
+        config: &CompressionConfig,
+        encoding: Encoding,
+        limits: &Limits,
+    ) -> Result<Self, ResponseError> {
+        if !self.body.is_empty()
+            && let Some(bytes) = encoding.compress(self.body)?
+        {
+            self.compressed = encoding.name().map(|name| (name, bytes));
+        }
+        let accepted = config.accept_encoding();
+        if accepted != "identity" {
+            self.accept_encoding = Some(accepted.into());
+        }
+        limits.check_headers(self.headers())?;
+        Ok(self)
+    }
+
+    /// HTTP body after the negotiated coding has been applied.
+    pub fn wire_body(&self) -> &[u8] {
+        self.compressed
+            .as_ref()
+            .map_or(self.body, |(_, bytes)| bytes)
     }
 
     /// HTTP fields to send, including prefixed trailing metadata.
@@ -760,8 +830,16 @@ impl<'a> WireResponse<'a> {
             .into_iter()
             .chain(core::iter::once(Header::new(
                 "accept-encoding",
-                b"identity",
+                self.accept_encoding
+                    .as_deref()
+                    .unwrap_or("identity")
+                    .as_bytes(),
             )))
+            .chain(
+                self.compressed
+                    .as_ref()
+                    .map(|(name, _)| Header::new("content-encoding", name.as_bytes())),
+            )
             .chain(self.allow_post.then_some(Header::new("allow", b"POST")))
             .chain(self.metadata.iter())
     }

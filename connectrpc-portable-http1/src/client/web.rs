@@ -133,9 +133,15 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> unary::ClientTransport
             )
             .await?;
         let (limits, _) = response.framed_buffer();
-        grpc_web::send_unary_request(&mut send, request.body, limits)
-            .await
-            .map_err(grpc_web::unary_fault)?;
+        connectrpc_portable::streaming::send_framed_request(
+            &mut send,
+            request.body,
+            request.encoding(),
+            limits,
+        )
+        .await
+        .map_err(connectrpc_portable::streaming::CallError::from)
+        .map_err(grpc_web::unary_fault)?;
         let (status, owned) = receive
             .read_head::<unary::CallError<_>, _>(|status, fields| {
                 limits

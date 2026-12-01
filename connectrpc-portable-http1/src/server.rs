@@ -5,6 +5,7 @@ use core::cell::Cell;
 use connectrpc_portable::unary;
 use connectrpc_portable::{
     Header, Limits,
+    compression::{CompressionConfig, Encoding},
     streaming::{
         ConnectionDisposition, Request, RequestError, ResponseTransport, ServerTransport,
         WireResponseHead,
@@ -33,9 +34,34 @@ pub async fn accept_grpc_web<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
     ),
     Error<R::Error>,
 > {
+    accept_grpc_web_with_compression(read, write, scratch, limits, CompressionConfig::identity())
+        .await
+}
+
+#[cfg(feature = "grpc-web")]
+/// Accept the request with portable message compression.
+pub async fn accept_grpc_web_with_compression<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &'limits Limits,
+    compression: &'limits CompressionConfig,
+) -> Result<
+    (
+        Result<grpc_web::Request<'limits>, grpc_web::Rejection>,
+        Server<'io, R, W>,
+    ),
+    Error<R::Error>,
+> {
     let (http, server) = receive_request(read, write, scratch).await?;
     let fields: Vec<_> = request_fields(&http).collect();
-    let head = grpc_web::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    let head = grpc_web::Request::prepare_with_compression(
+        &http.method.to_string(),
+        http.path,
+        &fields,
+        limits,
+        compression,
+    );
     Ok((head, server))
 }
 
@@ -48,9 +74,26 @@ pub async fn accept<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
     scratch: &'io mut [u8],
     limits: &'limits Limits,
 ) -> Result<(Result<Request<'limits>, RequestError>, Server<'io, R, W>), Error<R::Error>> {
+    accept_with_compression(read, write, scratch, limits, CompressionConfig::identity()).await
+}
+
+/// Accept the request with portable message compression.
+pub async fn accept_with_compression<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &'limits Limits,
+    compression: &'limits CompressionConfig,
+) -> Result<(Result<Request<'limits>, RequestError>, Server<'io, R, W>), Error<R::Error>> {
     let (http, server) = receive_request(read, write, scratch).await?;
     let fields: Vec<_> = request_fields(&http).collect();
-    let request = Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    let request = Request::prepare_with_compression(
+        &http.method.to_string(),
+        http.path,
+        &fields,
+        limits,
+        compression,
+    );
     Ok((request, server))
 }
 
@@ -89,11 +132,46 @@ pub async fn accept_unary<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
         &mut RequestBody<'_, 'io, R>,
     ) -> Result<unary::WireResponse<'reply>, unary::ResponseError>,
 ) -> Result<Server<'io, R, W>, UnaryError<R::Error>> {
+    accept_unary_with_compression(
+        read,
+        write,
+        scratch,
+        limits,
+        CompressionConfig::identity(),
+        dispatch,
+    )
+    .await
+}
+
+#[cfg(feature = "unary")]
+/// Accept one unary POST with portable compression.
+pub async fn accept_unary_with_compression<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &Limits,
+    compression: &CompressionConfig,
+    dispatch: impl AsyncFnOnce(
+        Result<unary::Request<'_>, unary::RequestError>,
+        &mut RequestBody<'_, 'io, R>,
+    ) -> Result<unary::WireResponse<'reply>, unary::ResponseError>,
+) -> Result<Server<'io, R, W>, UnaryError<R::Error>> {
     let (http, mut server) = receive_request(read, write, scratch).await?;
     let fields: Vec<_> = request_fields(&http).collect();
-    let request = unary::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    let request = unary::Request::prepare_with_compression(
+        &http.method.to_string(),
+        http.path,
+        &fields,
+        limits,
+        compression,
+    );
+    let coding = request
+        .as_ref()
+        .map_or(Encoding::IDENTITY, unary::Request::response_encoding);
     let (mut input, _) = server.bodies();
-    let reply = dispatch(request, &mut input).await?;
+    let reply = dispatch(request, &mut input)
+        .await?
+        .compress(compression, coding, limits)?;
     send_unary(&mut server, reply).await?;
     Ok(server)
 }
@@ -182,10 +260,10 @@ async fn send_unary<R: Read, W: Write<Error = R::Error>>(
             writer,
             reply.status,
             reply.headers(),
-            Some(reply.body.len() as u64),
+            Some(reply.wire_body().len() as u64),
         )
         .await?;
-        writer.write_all(reply.body).await?;
+        writer.write_all(reply.wire_body()).await?;
         writer.flush().await
     }
     .await

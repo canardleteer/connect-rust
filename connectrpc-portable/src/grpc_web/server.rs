@@ -3,6 +3,7 @@ use alloc::{string::String, vec::Vec};
 use crate::{
     Code, Header, Limits, Metadata, Timeout,
     codec::Codec,
+    compression::{CompressionConfig, CompressionError, Encoding, IDENTITY, grpc_header},
     grpc_status,
     protocol::{check_path, has_media, header},
     streaming::{
@@ -21,6 +22,9 @@ pub struct Request<'a> {
     codec: Codec,
     timeout: Option<Timeout>,
     limits: &'a Limits,
+    compression: &'a CompressionConfig,
+    decode: Encoding,
+    encode: Encoding,
 }
 
 impl<'a> Request<'a> {
@@ -30,6 +34,17 @@ impl<'a> Request<'a> {
         target: &str,
         fields: &[Header<'_>],
         limits: &'a Limits,
+    ) -> Result<Self, Rejection> {
+        Self::prepare_with_compression(method, target, fields, limits, &IDENTITY)
+    }
+
+    /// Validate a binary gRPC-Web request and negotiate message compression.
+    pub fn prepare_with_compression(
+        method: &str,
+        target: &str,
+        fields: &[Header<'_>],
+        limits: &'a Limits,
+        compression: &'a CompressionConfig,
     ) -> Result<Self, Rejection> {
         let kind = header(fields, "content-type").map_err(|_| Rejection::media())?;
         if has_media(kind, "application/grpc-web-text")
@@ -46,6 +61,9 @@ impl<'a> Request<'a> {
             return Err(reject(Code::Unimplemented));
         }
         check_identity(fields).map_err(|_| reject(Code::Unimplemented))?;
+        let (decode, encode) = compression
+            .prepare(fields, "grpc-encoding", "grpc-accept-encoding")
+            .map_err(|_| reject(Code::Unimplemented))?;
         check_path(target).map_err(|_| reject(Code::InvalidArgument))?;
         let timeout = grpc_status::single(fields, grpc_status::TIMEOUT)
             .and_then(|value| value.map(grpc_status::timeout).transpose())
@@ -58,6 +76,9 @@ impl<'a> Request<'a> {
             codec,
             timeout,
             limits,
+            compression,
+            decode,
+            encode,
         })
     }
 
@@ -85,6 +106,7 @@ impl<'a> Request<'a> {
             self.timeout,
             self.limits,
         )
+        .with_framed_compression(self.decode, self.encode, self.compression)
     }
 }
 
@@ -146,7 +168,9 @@ impl<W: ResponseSink> Response<W> {
             "content-type",
             content_type(self.codec).as_bytes(),
         ))
-        .chain(metadata.filter(|field| !grpc_status::reserved(field.name)))
+        .chain(metadata.filter_map(|field| {
+            grpc_header(field).or_else(|| (!grpc_status::reserved(field.name)).then_some(field))
+        }))
         .collect();
         limits
             .check_headers(fields.iter().copied())
@@ -319,7 +343,8 @@ impl Request<'_> {
         let reply = match request {
             Err(error) => PreparedReply::error(error.status()),
             Ok(request) => {
-                let mut frames = EnvelopeReader::messages(Direction::Request);
+                let mut frames =
+                    EnvelopeReader::messages(Direction::Request).with_encoding(self.decode);
                 match frames.next(input, scratch, self.limits).await {
                     Ok(Some(Frame::Message(payload))) => {
                         match input
@@ -336,7 +361,9 @@ impl Request<'_> {
                     Err(error) => {
                         let code = match error {
                             EnvelopeError::Body(
-                                BodyError::Limit(_) | BodyError::OutputTooSmall(_),
+                                BodyError::Limit(_)
+                                | BodyError::OutputTooSmall(_)
+                                | BodyError::Compression(CompressionError::Limit),
                             ) => Code::ResourceExhausted,
                             EnvelopeError::Body(BodyError::Transport(_)) => {
                                 return Err(CallError::from(error).into());
@@ -352,7 +379,22 @@ impl Request<'_> {
         let mut output = Response::new(output, self.codec);
         if reply.metadata.headers.iter().next().is_some() || reply.message.is_ok() {
             output
-                .start(reply.metadata.headers.iter(), self.limits)
+                .start(
+                    reply
+                        .metadata
+                        .headers
+                        .iter()
+                        .chain(
+                            self.encode.name().map(|name| {
+                                Header::new("connect-content-encoding", name.as_bytes())
+                            }),
+                        )
+                        .chain(core::iter::once(Header::new(
+                            "connect-accept-encoding",
+                            self.compression.accept_encoding().as_bytes(),
+                        ))),
+                    self.limits,
+                )
                 .await
                 .map_err(BodyError::Transport)
                 .map_err(CallError::from)?;
@@ -360,6 +402,7 @@ impl Request<'_> {
         let error = match reply.message {
             Ok(payload) => {
                 EnvelopeWriter::new(Direction::Response)
+                    .with_encoding(self.encode)
                     .message(&mut output, payload, self.limits)
                     .await
                     .map_err(CallError::from)?;

@@ -104,6 +104,9 @@ pub trait BodyWrite {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BodyError<E> {
+    /// The compression codec rejected the payload or its size.
+    #[error(transparent)]
+    Compression(#[from] crate::compression::CompressionError),
     /// The body exceeds the configured byte limit.
     #[error("body exceeds the {0}-byte wire limit")]
     Limit(usize),

@@ -38,7 +38,7 @@ impl ClientTransport for GrpcDial {
             stream_write_failed,
         )
         .await?;
-        head.accept_with_http_trailers(status, metadata)?;
+        head.accept_with_grpc_encoding(status, metadata, receive.encoding.as_deref())?;
         Ok(receive)
     }
 }
@@ -67,7 +67,7 @@ impl ClientStreamTransport for GrpcDial {
             stream_write_failed,
         )
         .await?;
-        head.accept_with_http_trailers(status, metadata)?;
+        head.accept_with_grpc_encoding(status, metadata, receive.encoding.as_deref())?;
         Ok(receive)
     }
 }

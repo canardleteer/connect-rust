@@ -24,11 +24,13 @@ pub use client::{Client, Receive, Send};
 #[cfg(feature = "grpc-web")]
 pub use client::{GrpcWebClient, GrpcWebReceive};
 pub use edge_http::io::Error;
-#[cfg(feature = "grpc-web")]
-pub use server::accept_grpc_web;
-pub use server::{RequestBody, ResponseBody, Server, accept};
+pub use server::{RequestBody, ResponseBody, Server, accept, accept_with_compression};
 #[cfg(feature = "unary")]
-pub use server::{UnaryBody, UnaryError, accept_unary, accept_unary_with_get};
+pub use server::{
+    UnaryBody, UnaryError, accept_unary, accept_unary_with_compression, accept_unary_with_get,
+};
+#[cfg(feature = "grpc-web")]
+pub use server::{accept_grpc_web, accept_grpc_web_with_compression};
 
 const FIELDS: usize = 64;
 const MAX_CHUNK: usize = 16 * 1024;

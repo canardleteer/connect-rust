@@ -46,6 +46,7 @@ pub async fn receive_unary<R: BodyRead>(
     codec: Codec,
     response: &mut ResponseReceiver<'_, '_>,
 ) -> Result<(), CallError<R::Error>> {
+    let encoding = response.decode_encoding(crate::protocol::header(headers, "grpc-encoding")?)?;
     let (limits, scratch) = response.framed_buffer();
     let head = super::response_head(status, headers, codec, limits)?;
     if status != 200 {
@@ -58,7 +59,7 @@ pub async fn receive_unary<R: BodyRead>(
             },
         ));
     }
-    let mut frames = EnvelopeReader::grpc_web();
+    let mut frames = EnvelopeReader::grpc_web().with_encoding(encoding);
     let terminal = match frames
         .next(reader, scratch, limits)
         .await

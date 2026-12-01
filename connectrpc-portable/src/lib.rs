@@ -51,3 +51,5 @@ pub use status::DetailError;
 pub use status::{Code, ErrorDetail, Status};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use timeout::{DeadlinePolicy, InvalidTimeout, Timeout};
+#[cfg(any(feature = "unary", feature = "streaming"))]
+pub mod compression;

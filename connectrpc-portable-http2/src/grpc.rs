@@ -6,6 +6,7 @@ use core::{future::poll_fn, pin::pin, str, task::Poll};
 
 use connectrpc_portable::{
     Code, Header, Limits, Metadata, MetadataError, Status, Timeout,
+    compression::{CompressionConfig, Encoding, grpc_header},
     grpc_status::{self, StatusError, TIMEOUT, format_timeout, metadata, reserved},
     streaming::{
         CallError, EndStream, ProtocolError, Request, ResponseHead, ResponseTransport,
@@ -88,10 +89,10 @@ fn check_head(fields: &[Header<'_>]) -> Result<(), GrpcError> {
             },
         );
     }
-    for name in ["grpc-encoding", "content-encoding"] {
-        if single(fields, name)?.is_some_and(|value| !value.eq_ignore_ascii_case(b"identity")) {
-            return Err(GrpcError::Encoding);
-        }
+    if single(fields, "content-encoding")?
+        .is_some_and(|value| !value.eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(GrpcError::Encoding);
     }
     Ok(())
 }
@@ -132,11 +133,9 @@ impl GrpcDial {
                 time.as_ref()
                     .map(|time| Header::new(TIMEOUT, time.as_bytes())),
             )
-            .chain(
-                metadata
-                    .filter(|field| !reserved(field.name))
-                    .map(|field| Header::new(field.name, field.value)),
-            );
+            .chain(metadata.filter_map(|field| {
+                grpc_header(field).or_else(|| (!reserved(field.name)).then_some(field))
+            }));
         let (send, receive) = self
             .endpoint
             .open_stream(&self.authority, path, fields)
@@ -153,6 +152,7 @@ impl GrpcDial {
             GrpcRx {
                 receive,
                 trailers_only: None,
+                encoding: None,
             },
         ))
     }
@@ -181,6 +181,7 @@ impl ClientTransport for GrpcDial {
 pub struct GrpcRx {
     receive: Rx<Client>,
     trailers_only: Option<Fields>,
+    encoding: Option<String>,
 }
 
 impl BodyRead for GrpcRx {
@@ -219,6 +220,11 @@ impl GrpcRx {
             .map_err(ProtocolError::from)?;
         if http_status == 200 {
             check_head(&views).map_err(invalid)?;
+            self.encoding = single(&views, "grpc-encoding")
+                .map_err(invalid)?
+                .map(|value| str::from_utf8(value).map(String::from))
+                .transpose()
+                .map_err(|_| invalid(GrpcError::Headers))?;
         }
         let trailers_only = self
             .receive
@@ -264,7 +270,7 @@ impl GrpcRx {
 impl ResponseBody for GrpcRx {
     async fn receive_head(&mut self, head: &mut ResponseHead<'_>) -> Result<(), CallError<Error>> {
         let (status, metadata) = self.read_grpc_head(head.limits()).await?;
-        Ok(head.accept_with_http_trailers(status, metadata)?)
+        Ok(head.accept_with_grpc_encoding(status, metadata, self.encoding.as_deref())?)
     }
 
     fn uses_http_trailers(&self) -> bool {
@@ -313,8 +319,18 @@ impl GrpcExchange {
     /// # Errors
     /// Returns invalid headers, unsupported framing, or a metadata budget failure.
     pub fn request<'a>(&self, limits: &'a Limits) -> Result<Request<'a>, CallError<Error>> {
+        self.request_with_compression(limits, CompressionConfig::identity())
+    }
+
+    /// Validate a native gRPC request with portable compression.
+    pub fn request_with_compression<'a>(
+        &self,
+        limits: &'a Limits,
+        compression: &'a CompressionConfig,
+    ) -> Result<Request<'a>, CallError<Error>> {
         let head = self.head.view();
         let (fields, wire_timeout) = request_fields(&self.head, limits)?;
+        let (decode, encode) = negotiate_compression(compression, &fields)?;
         Request::prepare_with_http_trailers(
             head.method_str(),
             head.target(),
@@ -322,6 +338,7 @@ impl GrpcExchange {
             wire_timeout,
             limits,
         )
+        .map(|request| request.with_framed_compression(decode, encode, compression))
         .map_err(|_| invalid(GrpcError::Headers))
     }
 
@@ -392,6 +409,21 @@ impl GrpcExchange {
     }
 }
 
+fn negotiate_compression(
+    compression: &CompressionConfig,
+    fields: &[Header<'_>],
+) -> Result<(Encoding, Encoding), CallError<Error>> {
+    compression
+        .prepare(fields, "grpc-encoding", "grpc-accept-encoding")
+        .map_err(|error| {
+            if error == ProtocolError::Encoding {
+                invalid(GrpcError::Encoding)
+            } else {
+                error.into()
+            }
+        })
+}
+
 fn request_fields<'a>(
     head: &'a OwnedRequestHead,
     limits: &Limits,
@@ -457,7 +489,9 @@ impl GrpcTx {
         limits: &Limits,
     ) -> Result<(), TransportError<Error>> {
         let fields: Vec<_> = core::iter::once(MEDIA)
-            .chain(metadata.filter(|field| !reserved(field.name)))
+            .chain(metadata.filter_map(|field| {
+                grpc_header(field).or_else(|| (!reserved(field.name)).then_some(field))
+            }))
             .collect();
         limits
             .check_headers(fields.iter().copied())

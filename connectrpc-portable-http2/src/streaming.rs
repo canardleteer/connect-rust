@@ -1,3 +1,4 @@
+use connectrpc_portable::compression::CompressionConfig;
 use core::{future::poll_fn, pin::pin, task::Poll};
 
 use alloc::vec::Vec;
@@ -54,12 +55,27 @@ impl StreamingExchange {
         &self,
         limits: &'limits Limits,
     ) -> Result<Request<'limits>, RequestError> {
+        self.request_with_compression(limits, CompressionConfig::identity())
+    }
+
+    /// Validate the request with portable compression enabled.
+    pub fn request_with_compression<'limits>(
+        &self,
+        limits: &'limits Limits,
+        compression: &'limits CompressionConfig,
+    ) -> Result<Request<'limits>, RequestError> {
         let head = self.head.view();
         let fields: Vec<_> = head
             .headers()
             .map(|(name, value)| Header::new(name, value))
             .collect();
-        Request::prepare(head.method_str(), head.target(), &fields, limits)
+        Request::prepare_with_compression(
+            head.method_str(),
+            head.target(),
+            &fields,
+            limits,
+            compression,
+        )
     }
 }
 

@@ -1,7 +1,8 @@
 use alloc::{boxed::Box, string::ToString};
 
 use connectrpc_portable::{
-    Code, Limits, MetadataError, ReplyMetadata, Status,
+    Code, Header, Limits, MetadataError, ReplyMetadata, Status,
+    compression::{CompressionConfig, CompressionError, Encoding},
     streaming::{
         CallError, Direction, EndStream, EnvelopeError, EnvelopeReader, EnvelopeWriter, Frame,
         ProtocolError, ResponseTransport,
@@ -11,7 +12,8 @@ use connectrpc_portable::{
 };
 
 use super::{
-    GrpcDial, GrpcError, GrpcExchange, invalid, request_fields, reserved, streaming::HeadReady,
+    GrpcDial, GrpcError, GrpcExchange, invalid, negotiate_compression, request_fields, reserved,
+    streaming::HeadReady,
 };
 use crate::{
     Error,
@@ -39,7 +41,7 @@ impl GrpcExchange {
     /// # Errors
     /// Returns a local reply encoding, framing, or stream error.
     pub async fn dispatch_unary<'reply>(
-        mut self,
+        self,
         limits: &Limits,
         scratch: &mut [u8],
         dispatch: impl AsyncFnOnce(
@@ -47,15 +49,40 @@ impl GrpcExchange {
             &[u8],
         ) -> Result<PreparedReply<'reply>, ResponseError>,
     ) -> Result<(), GrpcUnaryError> {
+        self.dispatch_unary_with_compression(
+            limits,
+            scratch,
+            CompressionConfig::identity(),
+            dispatch,
+        )
+        .await
+    }
+
+    /// Dispatch a unary native gRPC call with portable compression enabled.
+    pub async fn dispatch_unary_with_compression<'reply>(
+        mut self,
+        limits: &Limits,
+        scratch: &mut [u8],
+        compression: &CompressionConfig,
+        dispatch: impl AsyncFnOnce(
+            &unary::Request<'_>,
+            &[u8],
+        ) -> Result<PreparedReply<'reply>, ResponseError>,
+    ) -> Result<(), GrpcUnaryError> {
         let head = self.head.view();
-        let reply = match request_fields(&self.head, limits) {
+        let mut encode = Encoding::IDENTITY;
+        let reply = match request_fields(&self.head, limits).and_then(|(fields, timeout)| {
+            let (decode, outbound) = negotiate_compression(compression, &fields)?;
+            encode = outbound;
+            Ok((fields, timeout, decode))
+        }) {
             Err(CallError::Body(BodyError::Transport(TransportError::Io(Error::Grpc(
                 GrpcError::Media,
             ))))) => {
                 return Ok(self.output.end_grpc(415, &[])?);
             }
             Err(error) => PreparedReply::error(rejection(error)?),
-            Ok((mut fields, timeout)) => {
+            Ok((mut fields, timeout, decode)) => {
                 fields.retain(|field| !reserved(field.name));
                 match unary::Request::prepare_framed(
                     head.method_str(),
@@ -69,7 +96,9 @@ impl GrpcExchange {
                     }
                     Err(error) => PreparedReply::error(error.status()),
                     Ok(request) => {
-                        match read_one(&mut self.input, Direction::Request, scratch, limits).await {
+                        match read_one(&mut self.input, Direction::Request, scratch, limits, decode)
+                            .await
+                        {
                             Ok(Some(length)) => dispatch(&request, &scratch[..length]).await?,
                             Ok(None) => PreparedReply::error(Status::new(Code::Unimplemented)),
                             Err(error) => PreparedReply::error(rejection(error)?),
@@ -82,13 +111,30 @@ impl GrpcExchange {
         let has_headers = reply.metadata.headers.iter().next().is_some();
         if has_headers || reply.message.is_ok() {
             self.output
-                .start_grpc(200, reply.metadata.headers.iter(), limits)
+                .start_grpc(
+                    200,
+                    reply
+                        .metadata
+                        .headers
+                        .iter()
+                        .chain(
+                            encode.name().map(|name| {
+                                Header::new("connect-content-encoding", name.as_bytes())
+                            }),
+                        )
+                        .chain(core::iter::once(Header::new(
+                            "connect-accept-encoding",
+                            compression.accept_encoding().as_bytes(),
+                        ))),
+                    limits,
+                )
                 .map_err(BodyError::Transport)
                 .map_err(CallError::from)?;
         }
         let error = match reply.message {
             Ok(payload) => {
                 EnvelopeWriter::new(Direction::Response)
+                    .with_encoding(encode)
                     .message(&mut self.output, payload, limits)
                     .await
                     .map_err(CallError::from)?;
@@ -113,7 +159,9 @@ fn rejection(error: CallError<Error>) -> Result<Status, CallError<Error>> {
     let code = match &error {
         CallError::Protocol(ProtocolError::Metadata(MetadataError::Limit))
         | CallError::Envelope(EnvelopeError::Body(
-            BodyError::Limit(_) | BodyError::OutputTooSmall(_),
+            BodyError::Limit(_)
+            | BodyError::OutputTooSmall(_)
+            | BodyError::Compression(CompressionError::Limit),
         )) => Code::ResourceExhausted,
         CallError::Envelope(EnvelopeError::Body(BodyError::Transport(_))) => return Err(error),
         CallError::Envelope(EnvelopeError::Compression) => Code::Internal,
@@ -135,8 +183,9 @@ async fn read_one(
     direction: Direction,
     scratch: &mut [u8],
     limits: &Limits,
+    coding: Encoding,
 ) -> Result<Option<usize>, CallError<Error>> {
-    let mut reader = EnvelopeReader::messages(direction);
+    let mut reader = EnvelopeReader::messages(direction).with_encoding(coding);
     let Some(Frame::Message(payload)) = reader.next(input, scratch, limits).await? else {
         return Ok(None);
     };
@@ -161,14 +210,18 @@ impl unary::ClientTransport for GrpcDial {
         {
             return Err(ProtocolError::UnexpectedCodec.into());
         }
-        let (limits, scratch) = response.framed_buffer();
+        let (limits, _) = response.framed_buffer();
         let (mut send, mut receive) =
             self.open_call(request.path, request.timeout, request.headers())?;
         let (http_status, headers) = exchange_head(
             async {
-                let mut writer = EnvelopeWriter::new(Direction::Request);
-                writer.message(&mut send, request.body, limits).await?;
-                Ok(writer.finish_request(&mut send).await?)
+                Ok(connectrpc_portable::streaming::send_framed_request(
+                    &mut send,
+                    request.body,
+                    request.encoding(),
+                    limits,
+                )
+                .await?)
             },
             receive.read_exchange_head(limits, HeadReady::RequestOrResponse),
             stream_write_failed,
@@ -188,7 +241,9 @@ impl unary::ClientTransport for GrpcDial {
                 metadata,
             ));
         }
-        let length = read_one(&mut receive, Direction::Response, scratch, limits)
+        let coding = response.decode_encoding(receive.encoding.as_deref())?;
+        let (limits, scratch) = response.framed_buffer();
+        let length = read_one(&mut receive, Direction::Response, scratch, limits, coding)
             .await
             .map_err(client_fault)?;
         let end = receive

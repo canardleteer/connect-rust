@@ -115,6 +115,7 @@ impl<T: ClientTransport> Client<T> {
             options,
             timeout_text.as_deref(),
             &self.limits,
+            &self.compression,
         )?;
         let (send, receive) = self.transport.open(UploadRequest(head)).await?;
         Ok((
@@ -122,12 +123,13 @@ impl<T: ClientTransport> Client<T> {
                 body: Some(ResetOnDrop::new(send)),
                 limits: &self.limits,
                 codec: method.request_codec(options.codec),
-                writer: EnvelopeWriter::new(Direction::Request),
+                writer: EnvelopeWriter::new(Direction::Request)
+                    .with_encoding(self.compression.encode_request()),
             },
             Receiver {
                 state: Incoming::Head {
                     body: ResetOnDrop::new(receive),
-                    head: ResponseHead::new(&self.limits, options.codec),
+                    head: ResponseHead::new(&self.limits, options.codec, &self.compression),
                     codec: method.response_codec(options.codec),
                 },
             },

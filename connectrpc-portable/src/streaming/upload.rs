@@ -140,6 +140,7 @@ struct Driver<'a, M, P> {
     scratch: &'a mut [u8],
     cache: &'a mut SizeCache,
     state: State,
+    encoding: crate::compression::Encoding,
 }
 
 impl<M: Message, P: RequestSource<M>, E> RequestBody<E> for Driver<'_, M, P> {
@@ -148,7 +149,7 @@ impl<M: Message, P: RequestSource<M>, E> RequestBody<E> for Driver<'_, M, P> {
             return Err(EnvelopeError::Closed.into());
         }
         self.state = State::Interrupted;
-        let mut frames = EnvelopeWriter::new(Direction::Request);
+        let mut frames = EnvelopeWriter::new(Direction::Request).with_encoding(self.encoding);
         while let Some(message) = self.source.next().await.map_err(CallError::Source)? {
             let size = self.codec.encode(
                 &message,
@@ -190,8 +191,9 @@ impl<T: ClientStreamTransport> Client<T> {
             options,
             timeout_text.as_deref(),
             &self.limits,
+            &self.compression,
         )?;
-        let mut response = ResponseHead::new(&self.limits, options.codec);
+        let mut response = ResponseHead::new(&self.limits, options.codec, &self.compression);
         let (body, completion) = {
             let mut driver = Driver {
                 source,
@@ -200,6 +202,7 @@ impl<T: ClientStreamTransport> Client<T> {
                 scratch: buffers.send,
                 cache: buffers.size_cache,
                 state: State::Open,
+                encoding: self.compression.encode_request(),
             };
             let body = self
                 .transport

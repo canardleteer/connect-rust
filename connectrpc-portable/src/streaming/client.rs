@@ -4,13 +4,14 @@ use buffa::{HasMessageView, Message, SizeCache};
 
 use super::{
     CallError, CallOptions, Codec, Decoded, Direction, EndStream, EnvelopeError, EnvelopeReader,
-    EnvelopeWriter, Frame, MessageCodec, Method, ProtocolError, State,
+    Frame, MessageCodec, Method, ProtocolError, State,
 };
 use crate::{
     Code, Header, Limits, Metadata, ReplyMetadata, Status, Timeout,
+    compression::{CompressionConfig, Encoding},
     metadata::{reserved, validate_custom},
     protocol::{JSON, check_encoding, check_path, has_media, header},
-    transport::{BodyError, BodyRead, BodyWrite, read_body},
+    transport::{BodyError, BodyRead, BodyWrite},
 };
 
 /// A streaming POST with exactly one encoded request message.
@@ -21,6 +22,8 @@ pub struct WireRequest<'a> {
     pub timeout: Option<Timeout>,
     payload: &'a [u8],
     limits: &'a Limits,
+    encoding: Encoding,
+    compression: &'a CompressionConfig,
     codec: Codec,
     timeout_text: Option<&'a str>,
     metadata: &'a [Header<'a>],
@@ -31,13 +34,21 @@ impl WireRequest<'_> {
     pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
         [
             Header::new("content-type", self.codec.stream_content_type().as_bytes()),
-            Header::new("connect-accept-encoding", b"identity"),
+            Header::new(
+                "connect-accept-encoding",
+                self.compression.accept_encoding().as_bytes(),
+            ),
             Header::new("connect-protocol-version", b"1"),
         ]
         .into_iter()
         .chain(
             self.timeout_text
                 .map(|value| Header::new("connect-timeout-ms", value.as_bytes())),
+        )
+        .chain(
+            self.encoding
+                .name()
+                .map(|name| Header::new("connect-content-encoding", name.as_bytes())),
         )
         .chain(self.metadata.iter().copied())
     }
@@ -58,9 +69,7 @@ impl WireRequest<'_> {
     ///
     /// Returns a failure if the writer cannot complete the request.
     pub async fn send<W: BodyWrite>(&self, writer: &mut W) -> Result<(), EnvelopeError<W::Error>> {
-        let mut envelope = EnvelopeWriter::new(Direction::Request);
-        envelope.message(writer, self.payload, self.limits).await?;
-        envelope.finish_request(writer).await
+        super::send_framed_request(writer, self.payload, self.encoding, self.limits).await
     }
 }
 
@@ -70,6 +79,7 @@ impl<'a> WireRequest<'a> {
         options: CallOptions<'a>,
         timeout_text: Option<&'a str>,
         limits: &'a Limits,
+        compression: &'a CompressionConfig,
     ) -> Result<Self, ProtocolError> {
         check_path(path)?;
         let request = Self {
@@ -77,6 +87,8 @@ impl<'a> WireRequest<'a> {
             timeout: options.timeout,
             payload: &[],
             limits,
+            encoding: compression.encode_request(),
+            compression,
             codec: options.codec,
             timeout_text,
             metadata: options.headers,
@@ -117,6 +129,7 @@ struct ReceivedHead {
     json_error: bool,
     headers: Metadata,
     http_trailers: bool,
+    encoding: Encoding,
     #[cfg(feature = "grpc-web")]
     web: Option<WebResponse>,
 }
@@ -131,14 +144,20 @@ struct WebResponse {
 pub struct ResponseHead<'a> {
     limits: &'a Limits,
     expected_codec: Codec,
+    compression: &'a CompressionConfig,
     received: Option<ReceivedHead>,
 }
 
 impl<'a> ResponseHead<'a> {
-    pub(super) const fn new(limits: &'a Limits, expected_codec: Codec) -> Self {
+    pub(super) const fn new(
+        limits: &'a Limits,
+        expected_codec: Codec,
+        compression: &'a CompressionConfig,
+    ) -> Self {
         Self {
             limits,
             expected_codec,
+            compression,
             received: None,
         }
     }
@@ -160,6 +179,16 @@ impl<'a> ResponseHead<'a> {
         status: u16,
         headers: Metadata,
     ) -> Result<(), ProtocolError> {
+        self.accept_with_grpc_encoding(status, headers, None)
+    }
+
+    /// Supply native gRPC metadata and the declared message coding.
+    pub fn accept_with_grpc_encoding(
+        &mut self,
+        status: u16,
+        headers: Metadata,
+        encoding: Option<&str>,
+    ) -> Result<(), ProtocolError> {
         if self.received.is_some() {
             return Err(ProtocolError::ResponseState);
         }
@@ -172,6 +201,7 @@ impl<'a> ResponseHead<'a> {
             json_error: false,
             headers,
             http_trailers: true,
+            encoding: self.compression.decode(encoding, false)?,
             #[cfg(feature = "grpc-web")]
             web: None,
         });
@@ -195,6 +225,9 @@ impl<'a> ResponseHead<'a> {
             json_error: false,
             headers: head.headers,
             http_trailers: false,
+            encoding: self
+                .compression
+                .decode(header(fields, "grpc-encoding")?, false)?,
             web: Some(WebResponse {
                 terminal: head.terminal,
                 saw_message: false,
@@ -219,10 +252,10 @@ impl<'a> ResponseHead<'a> {
         };
         Ok(ServerStream {
             body,
-            head,
             limits: self.limits,
             codec,
-            reader,
+            reader: reader.with_encoding(head.encoding),
+            head,
             trailers: None,
             state: State::Open,
         })
@@ -238,13 +271,16 @@ impl<'a> ResponseHead<'a> {
             return Err(ProtocolError::ResponseState);
         }
         self.limits.check_headers(fields.iter().copied())?;
-        check_encoding(fields, "content-encoding")?;
+        let name = if status == 200 {
+            check_encoding(fields, "content-encoding")?;
+            "connect-content-encoding"
+        } else {
+            "content-encoding"
+        };
+        let encoding = self.compression.decode(header(fields, name)?, false)?;
         let content_type = header(fields, "content-type")?;
-        if status == 200 {
-            check_encoding(fields, "connect-content-encoding")?;
-            if Codec::from_stream_content_type(content_type)? != self.expected_codec {
-                return Err(ProtocolError::UnexpectedCodec);
-            }
+        if status == 200 && Codec::from_stream_content_type(content_type)? != self.expected_codec {
+            return Err(ProtocolError::UnexpectedCodec);
         }
         let mut headers = Metadata::default();
         for field in fields.iter().filter(|field| !reserved(field.name)) {
@@ -255,6 +291,7 @@ impl<'a> ResponseHead<'a> {
         self.received = Some(ReceivedHead {
             status,
             json_error: has_media(content_type, JSON),
+            encoding,
             headers,
             http_trailers: false,
             #[cfg(feature = "grpc-web")]
@@ -268,12 +305,24 @@ impl<'a> ResponseHead<'a> {
 pub struct Client<T> {
     pub(super) transport: T,
     pub(super) limits: Limits,
+    pub(super) compression: CompressionConfig,
 }
 
 impl<T> Client<T> {
     /// Construct a client with per-message limits.
     pub const fn new(transport: T, limits: Limits) -> Self {
-        Self { transport, limits }
+        Self {
+            transport,
+            limits,
+            compression: CompressionConfig::new(),
+        }
+    }
+
+    /// Configure per-message compression for generated calls.
+    #[must_use]
+    pub fn with_compression(mut self, compression: CompressionConfig) -> Self {
+        self.compression = compression;
+        self
     }
 
     /// Recover the adapter.
@@ -306,6 +355,7 @@ impl<T: ClientTransport> Client<T> {
             options,
             timeout_text.as_deref(),
             &self.limits,
+            &self.compression,
         )?;
         let length = method.request_codec(options.codec).encode(
             message,
@@ -313,8 +363,15 @@ impl<T: ClientTransport> Client<T> {
             self.limits.max_request_bytes.min(u32::MAX as usize),
             cache,
         )?;
-        request.payload = &send[..length];
-        let mut head = ResponseHead::new(&self.limits, options.codec);
+        let compressed = request
+            .encoding
+            .compress(&send[..length])
+            .map_err(BodyError::from)?;
+        request.payload = compressed.as_deref().unwrap_or(&send[..length]);
+        if compressed.is_none() {
+            request.encoding = Encoding::IDENTITY;
+        }
+        let mut head = ResponseHead::new(&self.limits, options.codec, &self.compression);
         let body = self.transport.exchange(request, &mut head).await?;
         Ok(head.into_stream(method.response_codec(options.codec), body)?)
     }
@@ -387,7 +444,11 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
             State::Open => self.state = State::Interrupted,
         }
         if self.head.status != 200 {
-            let length = read_body(&mut self.body, receive, self.limits.max_error_bytes).await?;
+            let length = self
+                .head
+                .encoding
+                .read_bare(&mut self.body, receive, self.limits.max_error_bytes)
+                .await?;
             let fallback = Code::from_http_status(self.head.status);
             let status = if self.head.json_error {
                 Status::from_wire(&receive[..length], fallback)

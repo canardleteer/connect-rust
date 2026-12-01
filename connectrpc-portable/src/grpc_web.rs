@@ -1,5 +1,6 @@
-//! Binary gRPC-Web with identity encoding over adapter-owned HTTP I/O.
+//! Binary gRPC-Web over adapter-owned HTTP I/O.
 
+use crate::compression::grpc_header;
 use alloc::{string::String, vec::Vec};
 
 use crate::{
@@ -44,8 +45,7 @@ fn media(value: Option<&str>) -> Result<Codec, ProtocolError> {
 }
 
 fn check_identity(fields: &[Header<'_>]) -> Result<(), ProtocolError> {
-    check_encoding(fields, "content-encoding")?;
-    check_encoding(fields, "grpc-encoding")
+    check_encoding(fields, "content-encoding")
 }
 
 /// Request headers for one binary gRPC-Web POST, for HTTP and Fetch adapters.
@@ -62,12 +62,21 @@ impl<'a> RequestHeaders<'a> {
         timeout: Option<Timeout>,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Self {
+        let mut fields: Vec<_> = fields
+            .filter_map(|field| {
+                grpc_header(field).or_else(|| (!grpc_status::reserved(field.name)).then_some(field))
+            })
+            .collect();
+        if !fields
+            .iter()
+            .any(|field| field.name == "grpc-accept-encoding")
+        {
+            fields.push(Header::new("grpc-accept-encoding", b"identity"));
+        }
         Self {
             media: content_type(codec),
             timeout: timeout.map(grpc_status::format_timeout),
-            fields: fields
-                .filter(|field| !grpc_status::reserved(field.name))
-                .collect(),
+            fields,
         }
     }
 
@@ -76,7 +85,6 @@ impl<'a> RequestHeaders<'a> {
         [
             Header::new("content-type", self.media.as_bytes()),
             Header::new("x-grpc-web", b"1"),
-            Header::new("grpc-accept-encoding", b"identity"),
         ]
         .into_iter()
         .chain(

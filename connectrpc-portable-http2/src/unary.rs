@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use connectrpc_portable::{
     Header, Limits,
+    compression::{CompressionConfig, Encoding},
     transport::{BodyError, write_body},
     unary::{
         self, CallError, ClientTransport, Request, RequestError, ResponseReceiver, WireRequest,
@@ -63,8 +64,22 @@ impl UnaryExchange {
     ///
     /// Returns a local reply encoding or stream error.
     pub async fn dispatch<'reply>(
+        self,
+        limits: &Limits,
+        dispatch: impl AsyncFnOnce(
+            Result<Request<'_>, RequestError>,
+            &mut Rx<Server>,
+        ) -> Result<WireResponse<'reply>, unary::ResponseError>,
+    ) -> Result<(), UnaryError> {
+        self.dispatch_with_compression(limits, CompressionConfig::identity(), dispatch)
+            .await
+    }
+
+    /// Read and dispatch a unary POST with portable compression.
+    pub async fn dispatch_with_compression<'reply>(
         mut self,
         limits: &Limits,
+        compression: &CompressionConfig,
         dispatch: impl AsyncFnOnce(
             Result<Request<'_>, RequestError>,
             &mut Rx<Server>,
@@ -75,12 +90,24 @@ impl UnaryExchange {
             .headers()
             .map(|(name, value)| Header::new(name, value))
             .collect();
-        let request = Request::prepare(head.method_str(), head.target(), &fields, limits);
-        let reply = dispatch(request, &mut self.input).await?;
+        let request = Request::prepare_with_compression(
+            head.method_str(),
+            head.target(),
+            &fields,
+            limits,
+            compression,
+        );
+        let coding = request
+            .as_ref()
+            .map_or(Encoding::IDENTITY, Request::response_encoding);
+        let reply =
+            dispatch(request, &mut self.input)
+                .await?
+                .compress(compression, coding, limits)?;
         self.output
             .write_head(reply.status, reply.headers())
             .map_err(BodyError::Transport)?;
-        write_body(&mut self.output, reply.body).await?;
+        write_body(&mut self.output, reply.wire_body()).await?;
         Ok(())
     }
 }

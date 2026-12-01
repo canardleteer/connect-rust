@@ -1,4 +1,5 @@
 use alloc::{string::String, vec::Vec};
+use connectrpc_portable::compression::CompressionConfig;
 
 #[cfg(feature = "unary")]
 use connectrpc_portable::unary;
@@ -128,7 +129,15 @@ impl unary::ClientTransport for GrpcWebDial {
             .map_err(grpc_web::unary_fault)?;
         let (limits, _) = response.framed_buffer();
         let (status, headers) = exchange_head(
-            grpc_web::send_unary_request(&mut send, request.body, limits),
+            async {
+                Ok(connectrpc_portable::streaming::send_framed_request(
+                    &mut send,
+                    request.body,
+                    request.encoding(),
+                    limits,
+                )
+                .await?)
+            },
             read.wait_for_response(true),
             stream_write_failed,
         )
@@ -222,12 +231,27 @@ impl GrpcWebExchange {
         &self,
         limits: &'a Limits,
     ) -> Result<grpc_web::Request<'a>, grpc_web::Rejection> {
+        self.request_with_compression(limits, CompressionConfig::identity())
+    }
+
+    /// Validate the request with portable compression enabled.
+    pub fn request_with_compression<'a>(
+        &self,
+        limits: &'a Limits,
+        compression: &'a CompressionConfig,
+    ) -> Result<grpc_web::Request<'a>, grpc_web::Rejection> {
         let view = self.head.view();
         let fields: Vec<_> = view
             .headers()
             .map(|(name, value)| Header::new(name, value))
             .collect();
-        grpc_web::Request::prepare(view.method_str(), view.target(), &fields, limits)
+        grpc_web::Request::prepare_with_compression(
+            view.method_str(),
+            view.target(),
+            &fields,
+            limits,
+            compression,
+        )
     }
 
     /// Take the raw HTTP body adapters for unary dispatch or rejection.

@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     Code, Header, Limits, Metadata, MetadataError, RequestContext, Status, Timeout,
+    compression::{CompressionConfig, CompressionError, Encoding, IDENTITY},
     metadata::reserved,
     protocol::{JSON, check_encoding, check_path, header, request_timeout},
     transport::{BodyError, BodyRead, BodyWrite, TransportError, write_body},
@@ -23,6 +24,9 @@ pub struct Request<'a> {
     limits: &'a Limits,
     context: Option<&'a RequestContext<'a>>,
     message_flags_only: bool,
+    decode: Encoding,
+    encode: Encoding,
+    accept_encoding: &'a str,
 }
 
 /// Typed middleware around generated streaming handlers.
@@ -93,6 +97,17 @@ impl<'a> Request<'a> {
         headers: &[Header<'_>],
         limits: &'a Limits,
     ) -> Result<Self, RequestError> {
+        Self::prepare_with_compression(method, path, headers, limits, &IDENTITY)
+    }
+
+    /// Validate a Connect streaming request and negotiate compression.
+    pub fn prepare_with_compression(
+        method: &str,
+        path: &str,
+        headers: &[Header<'_>],
+        limits: &'a Limits,
+        compression: &'a CompressionConfig,
+    ) -> Result<Self, RequestError> {
         if method != "POST" {
             return Err(RequestError::Method);
         }
@@ -102,7 +117,11 @@ impl<'a> Request<'a> {
             .map_err(ProtocolError::from)?;
         let codec = Codec::from_stream_content_type(header(headers, "content-type")?)?;
         check_encoding(headers, "content-encoding")?;
-        check_encoding(headers, "connect-content-encoding")?;
+        let (decode, encode) = compression.prepare(
+            headers,
+            "connect-content-encoding",
+            "connect-accept-encoding",
+        )?;
         let timeout = request_timeout(headers)?;
         let mut metadata = Metadata::default();
         for field in headers.iter().filter(|field| !reserved(field.name)) {
@@ -120,7 +139,24 @@ impl<'a> Request<'a> {
             limits,
             context: None,
             message_flags_only: false,
+            decode,
+            encode,
+            accept_encoding: compression.accept_encoding(),
         })
+    }
+
+    /// Attach negotiated message compression to a framed request.
+    #[must_use]
+    pub fn with_framed_compression(
+        mut self,
+        decode: Encoding,
+        encode: Encoding,
+        config: &'a CompressionConfig,
+    ) -> Self {
+        self.decode = decode;
+        self.encode = encode;
+        self.accept_encoding = config.accept_encoding();
+        self
     }
 
     /// Prepare a binary RPC using an adapter that carries status in HTTP trailers.
@@ -152,6 +188,9 @@ impl<'a> Request<'a> {
             limits,
             context: None,
             message_flags_only: true,
+            decode: Encoding::IDENTITY,
+            encode: Encoding::IDENTITY,
+            accept_encoding: "identity",
         })
     }
 
@@ -171,6 +210,9 @@ impl<'a> Request<'a> {
             limits,
             context: None,
             message_flags_only: true,
+            decode: Encoding::IDENTITY,
+            encode: Encoding::IDENTITY,
+            accept_encoding: "identity",
         }
     }
 
@@ -465,7 +507,8 @@ impl<'a> Request<'a> {
             codec,
             receive,
             framing: EnvelopeReader::new(Direction::Request)
-                .with_message_flags_only(self.message_flags_only),
+                .with_message_flags_only(self.message_flags_only)
+                .with_encoding(self.decode),
             state: State::Open,
         }
     }
@@ -486,7 +529,9 @@ impl<'a> Request<'a> {
             cache,
             request_complete,
             head: HeadState::Unsent,
-            writer: EnvelopeWriter::new(Direction::Response),
+            writer: EnvelopeWriter::new(Direction::Response).with_encoding(self.encode),
+            encoding: self.encode,
+            accept_encoding: self.accept_encoding,
         }
     }
 
@@ -497,7 +542,8 @@ impl<'a> Request<'a> {
         storage: &'body mut [u8],
     ) -> Result<Decoded<'body, In>, CallError<R::Error>> {
         let mut envelope = EnvelopeReader::new(Direction::Request)
-            .with_message_flags_only(self.message_flags_only);
+            .with_message_flags_only(self.message_flags_only)
+            .with_encoding(self.decode);
         let Some(Frame::Message(payload)) = envelope.next(reader, storage, self.limits).await?
         else {
             return Err(CallError::RequestCount);
@@ -566,7 +612,9 @@ fn request_failure_code<E>(error: &CallError<E>) -> Option<Code> {
         CallError::Envelope(EnvelopeError::Body(BodyError::Transport(_)))
         | CallError::Body(BodyError::Transport(_)) => None,
         CallError::Envelope(EnvelopeError::Body(
-            BodyError::Limit(_) | BodyError::OutputTooSmall(_),
+            BodyError::Limit(_)
+            | BodyError::OutputTooSmall(_)
+            | BodyError::Compression(CompressionError::Limit),
         ))
         | CallError::Decode(
             DecodeError::MessageTooLarge
@@ -674,6 +722,8 @@ async fn send_rejection<T: ResponseTransport>(
         metadata: &metadata,
         request_complete: false,
         limits,
+        encoding: Encoding::IDENTITY,
+        accept_encoding: "identity",
     };
     limits
         .check_headers(head.headers())
@@ -694,6 +744,8 @@ pub struct ResponseHead<'a> {
     media: Option<&'static str>,
     metadata: &'a Metadata,
     limits: &'a Limits,
+    encoding: Encoding,
+    accept_encoding: &'a str,
 }
 
 impl ResponseHead<'_> {
@@ -709,8 +761,13 @@ impl ResponseHead<'_> {
             .into_iter()
             .chain(core::iter::once(Header::new(
                 "connect-accept-encoding",
-                b"identity",
+                self.accept_encoding.as_bytes(),
             )))
+            .chain(
+                self.encoding
+                    .name()
+                    .map(|name| Header::new("connect-content-encoding", name.as_bytes())),
+            )
             .chain((self.status == 405).then_some(Header::new("allow", b"POST")))
             .chain(self.metadata.iter())
     }
@@ -816,6 +873,8 @@ pub struct ResponseWriter<'a, M, T> {
     request_complete: bool,
     head: HeadState,
     writer: EnvelopeWriter,
+    encoding: Encoding,
+    accept_encoding: &'a str,
 }
 
 impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
@@ -835,6 +894,8 @@ impl<M: Message, T: ResponseTransport> ResponseWriter<'_, M, T> {
             metadata,
             request_complete: self.request_complete,
             limits: self.limits,
+            encoding: self.encoding,
+            accept_encoding: self.accept_encoding,
         };
         if !self.transport.uses_http_trailers() {
             self.limits
