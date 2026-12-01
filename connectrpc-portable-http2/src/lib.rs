@@ -46,6 +46,10 @@ use h2_net::{
 };
 use http_net::OwnedRequestHead;
 
+#[cfg(feature = "auto-reconnect")]
+mod auto_reconnect;
+#[cfg(feature = "auto-reconnect")]
+pub use auto_reconnect::{AutoPool, ReconnectError, ReconnectHandler, ReconnectPolicy};
 #[cfg(feature = "grpc")]
 mod grpc;
 mod pool;
@@ -335,6 +339,7 @@ struct State<R: Role> {
     acceptor: Option<Waker>,
     ended: bool,
     closing: bool,
+    shutdown_pending: bool,
     stats: Stats,
 }
 
@@ -519,6 +524,7 @@ impl<R: Role> Endpoint<R> {
                 acceptor: None,
                 ended: false,
                 closing: false,
+                shutdown_pending: false,
                 stats: Stats::default(),
             })),
         }
@@ -566,7 +572,13 @@ impl<R: Role> Endpoint<R> {
             });
         }
         state.stats.received = state.stats.received.saturating_add(count);
-        state.events()
+        state.events()?;
+        if state.shutdown_pending && state.engine.settings_acked() {
+            state.shutdown_pending = false;
+            state.engine.shutdown();
+            wake(&mut state.driver);
+        }
+        Ok(())
     }
 
     /// Pass pending bytes to one synchronous socket write and consume its count.
@@ -614,7 +626,13 @@ impl<R: Role> Endpoint<R> {
             return;
         }
         state.closing = true;
-        state.engine.shutdown();
+        // h2-net's shutdown transition assumes the initial preface has
+        // already been parsed. Admission closes immediately either way.
+        if state.engine.settings_acked() {
+            state.engine.shutdown();
+        } else {
+            state.shutdown_pending = true;
+        }
         wake(&mut state.acceptor);
         wake(&mut state.driver);
     }

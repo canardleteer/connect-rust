@@ -142,7 +142,7 @@ impl<const N: usize> ClientTransport for &Pool<N> {
     }
 }
 
-async fn exchange(
+pub(crate) async fn exchange(
     (mut send, mut receive): (Tx<Client>, Rx<Client>),
     request: WireRequest<'_>,
     response: &mut ResponseReceiver<'_, '_>,

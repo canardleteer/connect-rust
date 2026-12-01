@@ -140,7 +140,7 @@ impl<const N: usize> ClientTransport for &Pool<N> {
     }
 }
 
-async fn download(
+pub(crate) async fn download(
     (mut send, mut receive): (Tx<Client>, Rx<Client>),
     request: WireRequest<'_>,
     head: &mut ResponseHead<'_>,
@@ -191,7 +191,7 @@ impl<const N: usize> ClientStreamTransport for &Pool<N> {
     }
 }
 
-async fn upload(
+pub(crate) async fn upload(
     (mut send, mut receive): (Tx<Client>, Rx<Client>),
     source: &mut impl RequestBody<Error>,
     head: &mut ResponseHead<'_>,

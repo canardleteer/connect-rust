@@ -12,6 +12,7 @@ categories = ["network-programming", "no-std"]
 resolver = "2"
 
 [features]
+auto-reconnect = []
 grpc = ["connectrpc-portable/grpc-status"]
 grpc-web = ["connectrpc-portable/grpc-web"]
 unary = ["connectrpc-portable/unary"]

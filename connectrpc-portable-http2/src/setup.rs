@@ -134,6 +134,11 @@ impl<S: Socket> Driver<S, Server> {
 }
 
 impl<S: Socket, R: Role> Driver<S, R> {
+    /// Inspect the endpoint or retain a shared handle before driving it.
+    pub fn endpoint(&self) -> &Endpoint<R> {
+        &self.retire.0
+    }
+
     /// Drive the connection until it ends. Cancellation drops the socket.
     pub async fn run(mut self) -> Result<(), DriverError<S::Error>> {
         poll_fn(|cx| self.poll_io(cx, Drive::Run)).await

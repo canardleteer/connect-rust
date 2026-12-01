@@ -170,6 +170,16 @@ impl<const N: usize> Pool<N> {
         self.connections.borrow_mut().closed = true;
     }
 
+    #[cfg(feature = "auto-reconnect")]
+    pub(crate) fn admission_closed(&self) -> bool {
+        self.connections.borrow().closed
+    }
+
+    #[cfg(feature = "auto-reconnect")]
+    pub(crate) fn authority(&self) -> Authority<'_> {
+        Authority::parse(&self.authority).expect("pool constructed with a valid HTTP authority")
+    }
+
     fn check_authority(&self, dial: &Dial) -> Result<(), RegistrationError> {
         if self.authority != dial.authority {
             return Err(RegistrationError::Authority);
@@ -182,17 +192,25 @@ impl<const N: usize> Pool<N> {
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
+        let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
+        self.open_stream_fields(path, &fields)
+    }
+
+    pub(crate) fn open_stream_fields(
+        &self,
+        path: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let connections = self.connections.borrow();
         if connections.closed {
             return Err(TransportError::Io(Error::NoConnection));
         }
-        let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
         let mut unavailable = Error::NoConnection;
         for endpoint in connections.endpoints.iter().flatten() {
             if !endpoint.is_ready() {
                 continue;
             }
-            match endpoint.open_stream_fields(&self.authority, path, &fields) {
+            match endpoint.open_stream_fields(&self.authority, path, fields) {
                 Ok(stream) => return Ok(stream),
                 Err(TransportError::Io(Error::Capacity | Error::Engine(SendError::Busy))) => {
                     unavailable = Error::Capacity;
