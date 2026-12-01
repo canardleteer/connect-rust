@@ -1,13 +1,14 @@
 use core::{
     future::{Future, poll_fn},
+    pin::pin,
     task::{Context, Poll},
 };
 
 use connectrpc_portable::{
-    Timer,
+    Elapsed, Timer,
     connection::{Connected, EstablishError, establish_until},
 };
-use h2_net::conn::Client;
+use h2_net::conn::{Client, Role, Server};
 
 use crate::{Dial, Endpoint, Error, MAX_OUTPUT};
 
@@ -57,6 +58,9 @@ pub enum DriverError<E> {
     /// The connection ended before setup or active streams could finish.
     #[error("HTTP/2 connection closed before the exchange completed")]
     Closed,
+    /// The absolute deadline elapsed before graceful shutdown completed.
+    #[error("HTTP/2 shutdown deadline elapsed")]
+    ShutdownDeadline(#[source] Elapsed),
 }
 
 /// A failure during HTTP/2 connection establishment.
@@ -71,18 +75,23 @@ pub enum SetupError<C, E> {
     Handshake(#[source] DriverError<E>),
 }
 
-/// Owns the socket of an established cleartext HTTP/2 client.
-///
-/// Drive [`Self::run`] on the same executor thread as its [`Dial`]. Dropping
-/// the driver also closes the socket and notifies active calls.
-pub struct Driver<S> {
+/// Owns a cleartext HTTP/2 socket. Drive it on the same executor thread as
+/// its endpoint. Dropping the driver releases the socket and notifies calls.
+pub struct Driver<S, R: Role = Client> {
     socket: S,
     // Fields drop in declaration order: release the socket before marking
     // the endpoint closed and waking calls that can now reserve a slot.
-    retire: Retire,
+    retire: Retire<R>,
 }
 
-struct Retire(Endpoint<Client>);
+struct Retire<R: Role>(Endpoint<R>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drive {
+    Establish,
+    Run,
+    Shutdown,
+}
 
 impl Dial {
     /// Complete routing and the HTTP/2 handshake under one absolute deadline.
@@ -102,7 +111,7 @@ impl Dial {
                 socket,
                 retire: Retire(dial.endpoint.clone()),
             };
-            poll_fn(|cx| driver.poll_io(cx, true))
+            poll_fn(|cx| driver.poll_io(cx, Drive::Establish))
                 .await
                 .map_err(SetupError::Handshake)?;
             Ok((dial, driver))
@@ -111,16 +120,59 @@ impl Dial {
     }
 }
 
-impl<S: Socket> Driver<S> {
+impl<S: Socket> Driver<S, Server> {
+    /// Pair an accepted cleartext socket with a server endpoint.
+    /// Drive the socket alongside calls accepted from the endpoint.
+    pub fn server(socket: S) -> (Endpoint<Server>, Self) {
+        let endpoint = Endpoint::server();
+        let driver = Self {
+            socket,
+            retire: Retire(endpoint.clone()),
+        };
+        (endpoint, driver)
+    }
+}
+
+impl<S: Socket, R: Role> Driver<S, R> {
     /// Drive the connection until it ends. Cancellation drops the socket.
     pub async fn run(mut self) -> Result<(), DriverError<S::Error>> {
-        poll_fn(|cx| self.poll_io(cx, false)).await
+        poll_fn(|cx| self.poll_io(cx, Drive::Run)).await
+    }
+
+    /// Drive the socket until it ends or the signal supplies an absolute
+    /// shutdown deadline. When signaled, stop admission and flush the
+    /// engine's graceful shutdown exchange while accepted calls finish.
+    /// At expiry, release the socket and wake unfinished calls.
+    pub async fn run_until_shutdown<T: Timer>(
+        mut self,
+        timer: &T,
+        signal: impl Future<Output = T::Deadline>,
+    ) -> Result<(), DriverError<S::Error>> {
+        let deadline = {
+            let mut signal = pin!(signal);
+            poll_fn(|cx| {
+                if let Poll::Ready(deadline) = signal.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(Some(deadline)));
+                }
+                self.poll_io(cx, Drive::Run)
+                    .map(|result| result.map(|()| None))
+            })
+            .await?
+        };
+        if let Some(deadline) = deadline {
+            self.retire.0.shutdown();
+            timer
+                .until(deadline, poll_fn(|cx| self.poll_io(cx, Drive::Shutdown)))
+                .await
+                .map_err(DriverError::ShutdownDeadline)??;
+        }
+        Ok(())
     }
 
     fn poll_io(
         &mut self,
         cx: &mut Context<'_>,
-        establishing: bool,
+        phase: Drive,
     ) -> Poll<Result<(), DriverError<S::Error>>> {
         let endpoint = &self.retire.0;
         endpoint.watch_driver(cx);
@@ -134,19 +186,19 @@ impl<S: Socket> Driver<S> {
                 Poll::Ready(Err(error)) => Err(DriverError::Write(error)),
             })?;
             if endpoint.is_done() {
-                return if establishing {
+                return if phase == Drive::Establish {
                     Poll::Ready(Err(DriverError::Closed))
                 } else {
                     Poll::Ready(Ok(()))
                 };
             }
             let output_len = endpoint.output_len();
-            if establishing && output_len == 0 && endpoint.is_ready() {
+            if phase == Drive::Establish && output_len == 0 && endpoint.is_ready() {
                 return Poll::Ready(Ok(()));
             }
             if output_len < MAX_OUTPUT as usize {
                 match self.socket.poll_read(cx, &mut input) {
-                    Poll::Ready(Ok(0)) if establishing || endpoint.active().1 != 0 => {
+                    Poll::Ready(Ok(0)) if phase != Drive::Run || endpoint.active().1 != 0 => {
                         return Poll::Ready(Err(DriverError::Closed));
                     }
                     Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
@@ -168,7 +220,7 @@ impl<S: Socket> Driver<S> {
     }
 }
 
-impl Drop for Retire {
+impl<R: Role> Drop for Retire<R> {
     fn drop(&mut self) {
         self.0.disconnected();
     }

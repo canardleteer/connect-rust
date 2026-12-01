@@ -26,6 +26,7 @@ pub struct Pool<const N: usize> {
 struct Connections<const N: usize> {
     endpoints: [Option<Endpoint<Client>>; N],
     reserved: bool,
+    closed: bool,
 }
 
 impl<const N: usize> Connections<N> {
@@ -45,7 +46,15 @@ impl<const N: usize> Connections<N> {
         self.endpoints.iter().flatten().count()
     }
 
+    fn check_admission(&self) -> Result<(), RegistrationError> {
+        if self.closed {
+            return Err(RegistrationError::Closed);
+        }
+        Ok(())
+    }
+
     fn insert(&mut self, dial: &Dial, capacity: usize) -> Result<(), RegistrationError> {
+        self.check_admission()?;
         if !dial.endpoint.is_ready() {
             return Err(RegistrationError::NotReady);
         }
@@ -85,6 +94,9 @@ pub enum RegistrationError {
     /// A connection setup already holds the pool's one reservation.
     #[error("HTTP/2 pool connection setup is already in progress")]
     SetupInProgress,
+    /// The caller permanently closed pool admission.
+    #[error("HTTP/2 pool admission is closed")]
+    Closed,
 }
 
 /// A connection slot held while the caller establishes one new socket.
@@ -119,6 +131,7 @@ impl<const N: usize> Pool<N> {
             connections: RefCell::new(Connections {
                 endpoints: [const { None }; N],
                 reserved: false,
+                closed: false,
             }),
         }
     }
@@ -138,6 +151,7 @@ impl<const N: usize> Pool<N> {
     /// the application has dropped both halves of every assigned stream.
     pub fn reserve(&self) -> Result<Reservation<'_, N>, RegistrationError> {
         let mut connections = self.connections.borrow_mut();
+        connections.check_admission()?;
         if connections.reserved {
             return Err(RegistrationError::SetupInProgress);
         }
@@ -147,6 +161,13 @@ impl<const N: usize> Pool<N> {
         }
         connections.reserved = true;
         Ok(Reservation { pool: self })
+    }
+
+    /// Permanently stop new calls, setup reservations, and registration.
+    /// Existing calls can finish while the caller signals each socket
+    /// driver with its shutdown deadline.
+    pub fn close_admission(&self) {
+        self.connections.borrow_mut().closed = true;
     }
 
     fn check_authority(&self, dial: &Dial) -> Result<(), RegistrationError> {
@@ -161,9 +182,12 @@ impl<const N: usize> Pool<N> {
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
+        let connections = self.connections.borrow();
+        if connections.closed {
+            return Err(TransportError::Io(Error::NoConnection));
+        }
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
         let mut unavailable = Error::NoConnection;
-        let connections = self.connections.borrow();
         for endpoint in connections.endpoints.iter().flatten() {
             if !endpoint.is_ready() {
                 continue;

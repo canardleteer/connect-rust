@@ -610,8 +610,12 @@ impl<R: Role> Endpoint<R> {
     /// Start a graceful HTTP/2 shutdown. Keep driving the socket until done.
     pub fn shutdown(&self) {
         let mut state = self.state.borrow_mut();
+        if state.ended {
+            return;
+        }
         state.closing = true;
         state.engine.shutdown();
+        wake(&mut state.acceptor);
         wake(&mut state.driver);
     }
 
