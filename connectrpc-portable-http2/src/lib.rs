@@ -55,7 +55,7 @@ mod streaming;
 mod unary;
 #[cfg(all(feature = "grpc", feature = "unary"))]
 pub use grpc::GrpcUnaryError;
-pub use pool::{Pool, RegistrationError};
+pub use pool::{Pool, RegistrationError, Reservation};
 pub use setup::{Driver, DriverError, SetupError, Socket};
 #[cfg(feature = "grpc-web")]
 mod web;
@@ -621,11 +621,16 @@ impl<R: Role> Endpoint<R> {
         state.engine.is_done() && state.engine.output().is_empty()
     }
 
-    /// Notify waiting operations that the driver retired the socket.
+    /// Notify waiting operations after the driver has released the socket.
     pub fn disconnected(&self) {
         let mut state = self.state.borrow_mut();
         state.ended = true;
         state.driver = None;
+        state.engine.close(ErrorCode::NO_ERROR);
+        let pending = state.engine.output().len();
+        state.engine.consume_output(pending);
+        // Heads still in the accept queue have no application-owned halves.
+        state.slots.retain(|slot| slot.request.is_none());
         for slot in &mut state.slots {
             if !slot.inbound_end {
                 slot.cancel(TransportError::Truncated);
@@ -635,6 +640,11 @@ impl<R: Role> Endpoint<R> {
             wake(&mut slot.canceled);
         }
         wake(&mut state.acceptor);
+    }
+
+    fn is_retired(&self) -> bool {
+        let state = self.state.borrow();
+        state.ended && state.slots.is_empty()
     }
 
     /// Snapshot the connection counters.

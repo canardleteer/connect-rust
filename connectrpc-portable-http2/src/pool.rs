@@ -1,5 +1,6 @@
 use alloc::rc::Rc;
 use alloc::{string::String, vec::Vec};
+use core::cell::RefCell;
 
 use connectrpc_portable::{
     Header,
@@ -19,7 +20,50 @@ use crate::{Dial, Endpoint, Error, Rx, Tx};
 /// order. Saturation is immediate and a started stream stays on its connection.
 pub struct Pool<const N: usize> {
     authority: String,
+    connections: RefCell<Connections<N>>,
+}
+
+struct Connections<const N: usize> {
     endpoints: [Option<Endpoint<Client>>; N],
+    reserved: bool,
+}
+
+impl<const N: usize> Connections<N> {
+    fn reclaim(&mut self) {
+        let mut retained = 0;
+        for index in 0..N {
+            if let Some(endpoint) = self.endpoints[index].take()
+                && !endpoint.is_retired()
+            {
+                self.endpoints[retained] = Some(endpoint);
+                retained += 1;
+            }
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.endpoints.iter().flatten().count()
+    }
+
+    fn insert(&mut self, dial: &Dial, capacity: usize) -> Result<(), RegistrationError> {
+        if !dial.endpoint.is_ready() {
+            return Err(RegistrationError::NotReady);
+        }
+        if self
+            .endpoints
+            .iter()
+            .flatten()
+            .any(|endpoint| Rc::ptr_eq(&endpoint.state, &dial.endpoint.state))
+        {
+            return Err(RegistrationError::Duplicate);
+        }
+        let index = self.count();
+        if index >= capacity {
+            return Err(RegistrationError::Full);
+        }
+        self.endpoints[index] = Some(dial.endpoint.clone());
+        Ok(())
+    }
 }
 
 /// A connection could not be registered in the pool.
@@ -38,6 +82,33 @@ pub enum RegistrationError {
     /// All pool connection slots are occupied.
     #[error("HTTP/2 pool has reached its connection capacity")]
     Full,
+    /// A connection setup already holds the pool's one reservation.
+    #[error("HTTP/2 pool connection setup is already in progress")]
+    SetupInProgress,
+}
+
+/// A connection slot held while the caller establishes one new socket.
+///
+/// Acquire it before starting resolution or dialing. Dropping it, including
+/// when setup fails or is canceled, releases the slot.
+#[must_use = "hold the reservation until the connection is installed or setup ends"]
+pub struct Reservation<'a, const N: usize> {
+    pool: &'a Pool<N>,
+}
+
+impl<const N: usize> Reservation<'_, N> {
+    /// Consume the reservation and append the ready dial in registration order.
+    /// The caller owns and drives the socket returned by [`Dial::establish`].
+    pub fn install(self, dial: &Dial) -> Result<(), RegistrationError> {
+        self.pool.check_authority(dial)?;
+        self.pool.connections.borrow_mut().insert(dial, N)
+    }
+}
+
+impl<const N: usize> Drop for Reservation<'_, N> {
+    fn drop(&mut self) {
+        self.pool.connections.borrow_mut().reserved = false;
+    }
 }
 
 impl<const N: usize> Pool<N> {
@@ -45,33 +116,43 @@ impl<const N: usize> Pool<N> {
     pub fn new(authority: Authority<'_>) -> Self {
         Self {
             authority: authority.as_str().into(),
-            endpoints: [const { None }; N],
+            connections: RefCell::new(Connections {
+                endpoints: [const { None }; N],
+                reserved: false,
+            }),
         }
     }
 
-    /// Register a ready dial. The pool shares the endpoint, and the caller
-    /// continues driving its socket. The authority must match byte for byte.
+    /// Register an already established dial for the same HTTP authority.
+    /// Use [`Self::reserve`] before dialing to bound the number of live sockets
+    /// during setup as well as after registration.
     pub fn register(&mut self, dial: &Dial) -> Result<(), RegistrationError> {
+        self.check_authority(dial)?;
+        let connections = self.connections.get_mut();
+        connections.reclaim();
+        connections.insert(dial, N - usize::from(connections.reserved))
+    }
+
+    /// Reserve one slot for a caller-managed connection attempt. Ready and
+    /// draining sockets count until the driver has released its socket and
+    /// the application has dropped both halves of every assigned stream.
+    pub fn reserve(&self) -> Result<Reservation<'_, N>, RegistrationError> {
+        let mut connections = self.connections.borrow_mut();
+        if connections.reserved {
+            return Err(RegistrationError::SetupInProgress);
+        }
+        connections.reclaim();
+        if connections.count() == N {
+            return Err(RegistrationError::Full);
+        }
+        connections.reserved = true;
+        Ok(Reservation { pool: self })
+    }
+
+    fn check_authority(&self, dial: &Dial) -> Result<(), RegistrationError> {
         if self.authority != dial.authority {
             return Err(RegistrationError::Authority);
         }
-        if !dial.endpoint.is_ready() {
-            return Err(RegistrationError::NotReady);
-        }
-        if self
-            .endpoints
-            .iter()
-            .flatten()
-            .any(|endpoint| Rc::ptr_eq(&endpoint.state, &dial.endpoint.state))
-        {
-            return Err(RegistrationError::Duplicate);
-        }
-        let vacant = self
-            .endpoints
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(RegistrationError::Full)?;
-        *vacant = Some(dial.endpoint.clone());
         Ok(())
     }
 
@@ -82,7 +163,8 @@ impl<const N: usize> Pool<N> {
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
         let mut unavailable = Error::NoConnection;
-        for endpoint in self.endpoints.iter().flatten() {
+        let connections = self.connections.borrow();
+        for endpoint in connections.endpoints.iter().flatten() {
             if !endpoint.is_ready() {
                 continue;
             }

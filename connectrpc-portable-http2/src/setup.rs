@@ -76,9 +76,13 @@ pub enum SetupError<C, E> {
 /// Drive [`Self::run`] on the same executor thread as its [`Dial`]. Dropping
 /// the driver also closes the socket and notifies active calls.
 pub struct Driver<S> {
-    endpoint: Endpoint<Client>,
     socket: S,
+    // Fields drop in declaration order: release the socket before marking
+    // the endpoint closed and waking calls that can now reserve a slot.
+    retire: Retire,
 }
+
+struct Retire(Endpoint<Client>);
 
 impl Dial {
     /// Complete routing and the HTTP/2 handshake under one absolute deadline.
@@ -95,8 +99,8 @@ impl Dial {
             let Connected { authority, socket } = connect.await.map_err(SetupError::Connect)?;
             let dial = Self::new(authority.as_str().into());
             let mut driver = Driver {
-                endpoint: dial.endpoint.clone(),
                 socket,
+                retire: Retire(dial.endpoint.clone()),
             };
             poll_fn(|cx| driver.poll_io(cx, true))
                 .await
@@ -118,38 +122,37 @@ impl<S: Socket> Driver<S> {
         cx: &mut Context<'_>,
         establishing: bool,
     ) -> Poll<Result<(), DriverError<S::Error>>> {
-        self.endpoint.watch_driver(cx);
+        let endpoint = &self.retire.0;
+        endpoint.watch_driver(cx);
         let mut input = [0; 512];
         for _ in 0..32 {
-            let written =
-                self.endpoint
-                    .output(|bytes| match self.socket.poll_write(cx, bytes) {
-                        Poll::Pending => Ok(0),
-                        Poll::Ready(Ok(0)) => Err(DriverError::WriteZero),
-                        Poll::Ready(Ok(count)) if count <= bytes.len() => Ok(count),
-                        Poll::Ready(Ok(_)) => Err(DriverError::Progress),
-                        Poll::Ready(Err(error)) => Err(DriverError::Write(error)),
-                    })?;
-            if self.endpoint.is_done() {
+            let written = endpoint.output(|bytes| match self.socket.poll_write(cx, bytes) {
+                Poll::Pending => Ok(0),
+                Poll::Ready(Ok(0)) => Err(DriverError::WriteZero),
+                Poll::Ready(Ok(count)) if count <= bytes.len() => Ok(count),
+                Poll::Ready(Ok(_)) => Err(DriverError::Progress),
+                Poll::Ready(Err(error)) => Err(DriverError::Write(error)),
+            })?;
+            if endpoint.is_done() {
                 return if establishing {
                     Poll::Ready(Err(DriverError::Closed))
                 } else {
                     Poll::Ready(Ok(()))
                 };
             }
-            let output_len = self.endpoint.output_len();
-            if establishing && output_len == 0 && self.endpoint.is_ready() {
+            let output_len = endpoint.output_len();
+            if establishing && output_len == 0 && endpoint.is_ready() {
                 return Poll::Ready(Ok(()));
             }
             if output_len < MAX_OUTPUT as usize {
                 match self.socket.poll_read(cx, &mut input) {
-                    Poll::Ready(Ok(0)) if establishing || self.endpoint.active().1 != 0 => {
+                    Poll::Ready(Ok(0)) if establishing || endpoint.active().1 != 0 => {
                         return Poll::Ready(Err(DriverError::Closed));
                     }
                     Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
                     Poll::Ready(Ok(count)) => {
                         let bytes = input.get(..count).ok_or(DriverError::Progress)?;
-                        self.endpoint.input(bytes)?;
+                        endpoint.input(bytes)?;
                         continue;
                     }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(DriverError::Read(error))),
@@ -165,8 +168,8 @@ impl<S: Socket> Driver<S> {
     }
 }
 
-impl<S> Drop for Driver<S> {
+impl Drop for Retire {
     fn drop(&mut self) {
-        self.endpoint.disconnected();
+        self.0.disconnected();
     }
 }
