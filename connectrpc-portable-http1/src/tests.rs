@@ -3,7 +3,7 @@ use alloc::{rc::Rc, vec, vec::Vec};
 use buffa::SizeCache;
 use buffa_types::google::protobuf::StringValue;
 use connectrpc_portable::{
-    Code, Limits, Metadata, Status,
+    Code, Limits, Metadata, Status, Timeout,
     streaming::{
         CallError, CallOptions, Client as Rpc, ConnectionDisposition, EndStream, Method,
         ServerBuffers,

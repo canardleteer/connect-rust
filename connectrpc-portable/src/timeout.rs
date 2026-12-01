@@ -1,4 +1,27 @@
-use core::{fmt, str::FromStr, time::Duration};
+use core::{fmt, future::Future, str::FromStr, time::Duration};
+
+/// A caller-provided clock for operation deadlines.
+pub trait Timer {
+    /// An absolute deadline in the caller's clock domain.
+    type Deadline: Copy;
+
+    /// Translate a Connect timeout once, at call open. Implementations may
+    /// impose a local limit when the peer specifies none.
+    fn deadline(&self, timeout: Option<Timeout>) -> Self::Deadline;
+
+    /// Drive work until it completes or the absolute deadline elapses.
+    /// On expiry, release the unfinished work before returning.
+    fn until<F: Future>(
+        &self,
+        deadline: Self::Deadline,
+        work: F,
+    ) -> impl Future<Output = Result<F::Output, Elapsed>>;
+}
+
+/// The caller's absolute deadline elapsed.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the absolute deadline elapsed")]
+pub struct Elapsed;
 
 /// A finite Connect timeout representable by `connect-timeout-ms`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -14,15 +14,14 @@ mod client;
 mod server;
 
 use alloc::string::ToString;
-use core::future::Future;
-
-use connectrpc_portable::{Header, Timeout, transport::TransportError};
+use connectrpc_portable::{Header, transport::TransportError};
 use edge_http::{BodyType, io::Body};
 use embedded_io_async::{ErrorType, Read, Write};
 
 pub use client::{Client, Receive, Send};
 #[cfg(feature = "grpc-web")]
 pub use client::{GrpcWebClient, GrpcWebReceive};
+pub use connectrpc_portable::{Elapsed, Timer};
 pub use edge_http::io::Error;
 pub use server::{RequestBody, ResponseBody, Server, accept, accept_with_compression};
 #[cfg(feature = "unary")]
@@ -34,25 +33,6 @@ pub use server::{accept_grpc_web, accept_grpc_web_with_compression};
 
 const FIELDS: usize = 64;
 const MAX_CHUNK: usize = 16 * 1024;
-
-/// A caller-provided clock. Compute one absolute deadline for the whole call.
-/// Implementations may impose a local limit when the peer specifies none.
-pub trait Timer {
-    /// An absolute deadline in the caller's clock domain.
-    type Deadline: Copy;
-    /// Translate a Connect timeout once, at open.
-    fn deadline(&self, timeout: Option<Timeout>) -> Self::Deadline;
-    /// Drive work until it completes or the deadline elapses.
-    fn until<F: Future>(
-        &self,
-        deadline: Self::Deadline,
-        work: F,
-    ) -> impl Future<Output = Result<F::Output, Elapsed>>;
-}
-
-/// The caller's absolute deadline elapsed.
-#[derive(Debug, Clone, Copy)]
-pub struct Elapsed;
 
 fn wire<E>(error: Error<E>) -> TransportError<Error<E>> {
     match error {

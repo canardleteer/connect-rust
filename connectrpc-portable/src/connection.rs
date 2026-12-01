@@ -2,8 +2,11 @@
 
 use core::{
     convert::Infallible,
+    future::Future,
     net::{IpAddr, Ipv6Addr, SocketAddr},
 };
+
+use crate::{Elapsed, Timer};
 
 /// A cleartext HTTP authority and its routing information.
 ///
@@ -194,4 +197,30 @@ pub async fn connect_direct<'a, C: Connector>(
         .await
         .map_err(ConnectError::Direct)?;
     Ok(Connected { authority, socket })
+}
+
+/// A timed establishment attempt failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EstablishError<E> {
+    /// The caller's absolute establishment deadline elapsed.
+    #[error(transparent)]
+    Deadline(#[from] Elapsed),
+    /// Setup failed before the deadline.
+    #[error("connection establishment failed")]
+    Setup(#[source] E),
+}
+
+/// Run socket establishment under a single absolute deadline in `timer`'s
+/// clock domain. Pass [`connect`], [`connect_with`], or [`connect_direct`] as
+/// `setup`. The same budget covers lookup and every dial attempt together.
+pub async fn establish_until<T: Timer, S, E>(
+    timer: &T,
+    deadline: T::Deadline,
+    setup: impl Future<Output = Result<S, E>>,
+) -> Result<S, EstablishError<E>> {
+    timer
+        .until(deadline, setup)
+        .await?
+        .map_err(EstablishError::Setup)
 }

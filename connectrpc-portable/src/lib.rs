@@ -29,7 +29,6 @@ mod scratch;
 mod status;
 #[cfg(feature = "streaming")]
 pub mod streaming;
-#[cfg(any(feature = "unary", feature = "streaming"))]
 mod timeout;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub mod transport;
@@ -50,7 +49,6 @@ pub use scratch::{Scratch, ScratchError};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub use status::DetailError;
 pub use status::{Code, ErrorDetail, Status};
-#[cfg(any(feature = "unary", feature = "streaming"))]
-pub use timeout::{DeadlinePolicy, InvalidTimeout, Timeout};
+pub use timeout::{DeadlinePolicy, Elapsed, InvalidTimeout, Timeout, Timer};
 #[cfg(any(feature = "unary", feature = "streaming"))]
 pub mod compression;
