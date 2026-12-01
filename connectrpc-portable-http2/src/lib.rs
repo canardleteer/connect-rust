@@ -589,6 +589,7 @@ impl<R: Role> Endpoint<R> {
     pub fn disconnected(&self) {
         let mut state = self.state.borrow_mut();
         state.ended = true;
+        state.driver = None;
         for slot in &mut state.slots {
             if !slot.inbound_end {
                 slot.cancel(TransportError::Truncated);
