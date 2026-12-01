@@ -16,6 +16,29 @@ use embedded_io_async::{ErrorType, Read, Write};
 
 use crate::{Error, FIELDS, Input, MAX_CHUNK, fields, framing, wire};
 
+#[cfg(feature = "grpc-web")]
+use connectrpc_portable::grpc_web;
+
+/// Accept one binary gRPC-Web request and its reusable HTTP body adapters.
+#[cfg(feature = "grpc-web")]
+pub async fn accept_grpc_web<'io, 'limits, R: Read, W: Write<Error = R::Error>>(
+    read: R,
+    write: W,
+    scratch: &'io mut [u8],
+    limits: &'limits Limits,
+) -> Result<
+    (
+        Result<grpc_web::Request<'limits>, grpc_web::Rejection>,
+        Server<'io, R, W>,
+    ),
+    Error<R::Error>,
+> {
+    let (http, server) = receive_request(read, write, scratch).await?;
+    let fields: Vec<_> = request_fields(&http).collect();
+    let head = grpc_web::Request::prepare(&http.method.to_string(), http.path, &fields, limits);
+    Ok((head, server))
+}
+
 /// Read one HTTP/1.1 request head. Supply fixed header/read-ahead storage and
 /// run this future under a header deadline. Dispatch the validated request
 /// through the generated server, or use the returned rejection's `respond`.
@@ -369,6 +392,36 @@ pub struct ResponseBody<'a, W> {
     started: &'a mut bool,
 }
 
+impl<W: Write> ResponseBody<'_, W> {
+    async fn start_http<'a>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = Header<'a>>,
+    ) -> Result<(), TransportError<Error<W::Error>>> {
+        if core::mem::replace(self.started, true) {
+            return Err(wire(Error::InvalidState));
+        }
+        response_head(self.output.as_raw_writer(), status, fields, None)
+            .await
+            .map_err(|error| wire(Error::Io(error)))
+    }
+}
+
+#[cfg(feature = "grpc-web")]
+impl<W: Write> grpc_web::ResponseSink for ResponseBody<'_, W> {
+    fn check_ready(&self) -> Result<(), TransportError<Self::Error>> {
+        self.check_response_ready()
+    }
+
+    async fn start_http(
+        &mut self,
+        status: u16,
+        fields: &[Header<'_>],
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.start_http(status, fields.iter().copied()).await
+    }
+}
+
 impl<W: Write> ResponseTransport for ResponseBody<'_, W> {
     fn check_response_ready(&self) -> Result<(), TransportError<Self::Error>> {
         if self.eof.get() {
@@ -382,17 +435,7 @@ impl<W: Write> ResponseTransport for ResponseBody<'_, W> {
         &mut self,
         head: WireResponseHead<'_>,
     ) -> Result<(), TransportError<Self::Error>> {
-        if core::mem::replace(self.started, true) {
-            return Err(wire(Error::InvalidState));
-        }
-        response_head(
-            self.output.as_raw_writer(),
-            head.status,
-            head.headers(),
-            None,
-        )
-        .await
-        .map_err(|e| wire(Error::Io(e)))
+        self.start_http(head.status, head.headers()).await
     }
 }
 

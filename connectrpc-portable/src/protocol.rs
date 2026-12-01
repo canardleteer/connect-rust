@@ -179,6 +179,10 @@ pub enum ProtocolError {
     /// A metadata syntax or limit failure.
     #[error(transparent)]
     Metadata(#[from] MetadataError),
+    /// A gRPC-Web unary reply did not contain exactly one message.
+    #[cfg(feature = "grpc-web")]
+    #[error("unary gRPC-Web response requires exactly one message")]
+    MessageCount,
     /// The adapter supplied an incomplete response or supplied it out of order.
     #[error("expected exactly one response head followed by its body")]
     ResponseState,

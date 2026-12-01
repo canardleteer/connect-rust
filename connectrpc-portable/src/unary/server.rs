@@ -116,6 +116,17 @@ impl<'a> Request<'a> {
         Self::from_validated_head(path, headers, limits, false, Codec::Proto, timeout)
     }
 
+    #[cfg(feature = "grpc-web")]
+    pub(crate) fn prepare_framed_with_codec(
+        path: &'a str,
+        headers: &'a [Header<'a>],
+        timeout: Option<Timeout>,
+        limits: &'a Limits,
+        codec: Codec,
+    ) -> Result<Self, RequestError> {
+        Self::from_validated_head(path, headers, limits, false, codec, timeout)
+    }
+
     /// Prepare a cacheable GET and decode its query message into caller storage.
     ///
     /// Use [`Self::decode`] or generated dispatch to enforce the procedure's

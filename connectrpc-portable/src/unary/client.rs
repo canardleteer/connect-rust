@@ -37,6 +37,11 @@ pub struct WireRequest<'a> {
 }
 
 impl WireRequest<'_> {
+    /// Codec of the encoded request message.
+    pub const fn codec(&self) -> Codec {
+        self.codec
+    }
+
     /// All Connect headers, including identity encoding negotiation.
     pub fn headers(&self) -> impl Iterator<Item = Header<'_>> {
         [
@@ -327,13 +332,22 @@ impl<'limits, 'receive> ResponseReceiver<'limits, 'receive> {
         length: usize,
         metadata: ReplyMetadata,
     ) -> Result<(), ProtocolError> {
+        self.accept_framed_with_codec(length, metadata, Codec::Proto)
+    }
+
+    pub(crate) fn accept_framed_with_codec(
+        &mut self,
+        length: usize,
+        metadata: ReplyMetadata,
+        codec: Codec,
+    ) -> Result<(), ProtocolError> {
         if self.head.is_some()
             || self.length.is_some()
             || length > self.output.len().min(self.limits.max_response_bytes)
         {
             return Err(ProtocolError::ResponseState);
         }
-        if self.codec != Codec::Proto {
+        if self.codec != codec {
             return Err(ProtocolError::UnexpectedCodec);
         }
         self.limits.check_headers(metadata.headers.iter())?;

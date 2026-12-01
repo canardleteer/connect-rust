@@ -42,6 +42,11 @@ impl WireRequest<'_> {
         .chain(self.metadata.iter().copied())
     }
 
+    /// Codec of the encoded request message.
+    pub const fn codec(&self) -> Codec {
+        self.codec
+    }
+
     /// The length of the enveloped request, for fixed-length HTTP bodies.
     pub const fn body_len(&self) -> u64 {
         self.payload.len() as u64 + super::HEADER_SIZE as u64
@@ -112,6 +117,14 @@ struct ReceivedHead {
     json_error: bool,
     headers: Metadata,
     http_trailers: bool,
+    #[cfg(feature = "grpc-web")]
+    web: Option<WebResponse>,
+}
+
+#[cfg(feature = "grpc-web")]
+struct WebResponse {
+    terminal: Option<Result<EndStream, crate::grpc_status::StatusError>>,
+    saw_message: bool,
 }
 
 /// Validates the HTTP response head supplied by a client adapter.
@@ -159,6 +172,33 @@ impl<'a> ResponseHead<'a> {
             json_error: false,
             headers,
             http_trailers: true,
+            #[cfg(feature = "grpc-web")]
+            web: None,
+        });
+        Ok(())
+    }
+
+    /// Accept binary gRPC-Web media and leading metadata from an HTTP adapter.
+    #[cfg(feature = "grpc-web")]
+    pub fn accept_grpc_web(
+        &mut self,
+        status: u16,
+        fields: &[Header<'_>],
+    ) -> Result<(), ProtocolError> {
+        if self.received.is_some() {
+            return Err(ProtocolError::ResponseState);
+        }
+        let head =
+            crate::grpc_web::response_head(status, fields, self.expected_codec, self.limits)?;
+        self.received = Some(ReceivedHead {
+            status,
+            json_error: false,
+            headers: head.headers,
+            http_trailers: false,
+            web: Some(WebResponse {
+                terminal: head.terminal,
+                saw_message: false,
+            }),
         });
         Ok(())
     }
@@ -171,6 +211,12 @@ impl<'a> ResponseHead<'a> {
         let head = self.received.ok_or(ProtocolError::ResponseState)?;
         let reader =
             EnvelopeReader::new(Direction::Response).with_message_flags_only(head.http_trailers);
+        #[cfg(feature = "grpc-web")]
+        let reader = if head.web.is_some() {
+            EnvelopeReader::grpc_web()
+        } else {
+            reader
+        };
         Ok(ServerStream {
             body,
             head,
@@ -211,6 +257,8 @@ impl<'a> ResponseHead<'a> {
             json_error: has_media(content_type, JSON),
             headers,
             http_trailers: false,
+            #[cfg(feature = "grpc-web")]
+            web: None,
         });
         Ok(())
     }
@@ -357,6 +405,11 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
             .await?
         {
             Some(Frame::Message(payload)) => {
+                #[cfg(feature = "grpc-web")]
+                if let Some(web) = &mut self.head.web {
+                    web.saw_message = true;
+                    web.terminal = None;
+                }
                 let message = self.codec.decode(payload, self.limits)?;
                 self.state = State::Open;
                 Ok(Some(message))
@@ -370,7 +423,19 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
                 self.record_end(end)?;
                 Ok(None)
             }
-            None => Err(EnvelopeError::MissingEnd.into()),
+            None => {
+                #[cfg(feature = "grpc-web")]
+                if let Some(web) = &mut self.head.web
+                    && !web.saw_message
+                    && let Some(end) = web.terminal.take()
+                {
+                    let end = end.map_err(EnvelopeError::GrpcStatus)?;
+                    self.head.headers = Metadata::default();
+                    self.record_end(end)?;
+                    return Ok(None);
+                }
+                Err(EnvelopeError::MissingEnd.into())
+            }
         }
     }
 
@@ -406,7 +471,11 @@ impl<M: HasMessageView, R: BodyRead> ServerStream<'_, M, R> {
 
     pub(super) fn record_end(&mut self, end: EndStream) -> Result<(), CallError<R::Error>> {
         self.trailers = Some(end.metadata);
-        if self.head.http_trailers || end.error.is_none() {
+        #[cfg(feature = "grpc-web")]
+        let web = self.head.web.is_some();
+        #[cfg(not(feature = "grpc-web"))]
+        let web = false;
+        if self.head.http_trailers || web || end.error.is_none() {
             self.state = State::Finished;
         }
         if let Some(status) = end.error {

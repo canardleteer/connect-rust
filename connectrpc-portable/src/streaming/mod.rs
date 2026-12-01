@@ -202,9 +202,13 @@ pub enum EnvelopeError<E> {
     #[error("expected a Connect end-stream envelope after the response message")]
     ExpectedEnd,
     /// More HTTP body bytes followed the terminal response envelope.
-    #[cfg(feature = "bidirectional")]
+    #[cfg(any(feature = "bidirectional", feature = "grpc-web"))]
     #[error("extra bytes after the Connect end-stream envelope")]
     AfterEnd,
+    /// The gRPC-Web trailer frame had invalid status or metadata.
+    #[cfg(feature = "grpc-web")]
+    #[error(transparent)]
+    GrpcStatus(#[from] crate::grpc_status::StatusError),
     /// The terminal response failed to encode or decode.
     #[error(transparent)]
     EndStream(#[from] EndStreamError),
@@ -231,6 +235,8 @@ pub struct EnvelopeReader {
     direction: Direction,
     state: State,
     message_flags_only: bool,
+    #[cfg(feature = "grpc-web")]
+    grpc_web: bool,
 }
 
 impl EnvelopeReader {
@@ -240,6 +246,8 @@ impl EnvelopeReader {
             direction,
             state: State::Open,
             message_flags_only: false,
+            #[cfg(feature = "grpc-web")]
+            grpc_web: false,
         }
     }
 
@@ -250,6 +258,16 @@ impl EnvelopeReader {
             direction,
             state: State::Open,
             message_flags_only: true,
+            #[cfg(feature = "grpc-web")]
+            grpc_web: false,
+        }
+    }
+
+    #[cfg(feature = "grpc-web")]
+    pub(crate) const fn grpc_web() -> Self {
+        Self {
+            grpc_web: true,
+            ..Self::messages(Direction::Response)
         }
     }
 
@@ -277,7 +295,7 @@ impl EnvelopeReader {
         self.read_frame(body, receive, limits, false).await
     }
 
-    async fn terminal<R: BodyRead>(
+    pub(crate) async fn terminal<R: BodyRead>(
         &mut self,
         body: &mut R,
         receive: &mut [u8],
@@ -311,6 +329,24 @@ impl EnvelopeReader {
             return Ok(None);
         }
         let [flags, a, b, c, d] = header;
+        #[cfg(feature = "grpc-web")]
+        if self.grpc_web && flags == crate::grpc_web::TRAILER {
+            let length = u32::from_be_bytes([a, b, c, d]) as usize;
+            let limit = crate::grpc_web::trailer_limit(limits);
+            if length > limit {
+                return Err(BodyError::Limit(limit).into());
+            }
+            let mut payload = alloc::vec![0; length];
+            if !fill(body, &mut payload).await? {
+                return Err(EnvelopeError::Truncated);
+            }
+            if body.read(&mut [0]).await.map_err(BodyError::Transport)? != 0 {
+                return Err(EnvelopeError::AfterEnd);
+            }
+            let end = crate::grpc_web::decode_trailer(&payload, limits)?;
+            self.state = State::Finished;
+            return Ok(Some(Frame::End(end)));
+        }
         if flags & COMPRESSED != 0 {
             return Err(EnvelopeError::Compression);
         }
@@ -476,7 +512,7 @@ fn wire_length<E>(size: usize, limit: usize) -> Result<u32, BodyError<E>> {
     Ok(size as u32)
 }
 
-async fn write_frame<W: BodyWrite>(
+pub(crate) async fn write_frame<W: BodyWrite>(
     body: &mut W,
     flags: u8,
     length: u32,

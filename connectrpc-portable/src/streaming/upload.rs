@@ -25,6 +25,11 @@ pub trait RequestSource<M> {
 pub struct UploadRequest<'a>(pub(super) WireRequest<'a>);
 
 impl UploadRequest<'_> {
+    /// Codec used by the generated request source.
+    pub const fn codec(&self) -> super::Codec {
+        self.0.codec()
+    }
+
     /// Request target relative to the adapter's authority.
     pub const fn path(&self) -> &str {
         self.0.path

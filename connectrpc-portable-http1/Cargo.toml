@@ -12,6 +12,7 @@ categories = ["network-programming", "no-std"]
 resolver = "2"
 
 [features]
+grpc-web = ["connectrpc-portable/grpc-web"]
 unary = ["connectrpc-portable/unary", "dep:thiserror"]
 
 [dependencies]

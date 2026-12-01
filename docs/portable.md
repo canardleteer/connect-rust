@@ -455,3 +455,22 @@ The pinned v1.0.5 cleartext HTTP/1.1 half-duplex profile passed 25 client and
 24 server cases. The companion runbook covers reproduction, TCP interoperability
 with the hosted service in both roles, Cortex-M33 execution and RISC-V linking.
 The cleartext HTTP/2 profile covers a reply arriving before request half-close.
+
+### Binary gRPC-Web
+
+Enable `grpc-web` in the portable HTTP adapter. `GrpcWebClient` uses a
+caller-supplied HTTP/1.1 socket and timer, and `GrpcWebDial` uses a caller-driven
+cleartext HTTP/2 endpoint. Both plug into the generated client types. Enable
+the adapter's `unary` feature for unary calls.
+
+On the server, use `accept_grpc_web` and validate the request before dispatch.
+Pass the prepared request and HTTP bodies to unary dispatch, or combine the
+bodies with `grpc_web::Exchange` for generated streaming dispatch. For
+bidirectional dispatch, pass the request reader and `grpc_web::Response`
+separately. Half-close HTTP/1.1 bidirectional uploads before consuming
+successful replies. HTTP/2 supports half-duplex and full-duplex calls.
+
+Use separate request and response payload bounds as for Connect. Binary
+gRPC-Web uses identity encoding and completes each response with a body
+trailer carrying gRPC status and application metadata. Clients also accept
+status fields in the response headers when the response body is empty.

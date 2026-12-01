@@ -7,43 +7,38 @@ use base64::{
 };
 use buffa::{DecodeError, Message};
 use buffa_types::google::protobuf::Any;
-use connectrpc_portable::{
-    ErrorDetail, Limits, MetadataError, Status,
-    streaming::{CallError, ProtocolError},
-};
 use connectrpc_types::google::rpc::Status as RichStatus;
 
-use super::{GrpcError, invalid};
-use crate::Error;
+use crate::{ErrorDetail, Limits, MetadataError, Status};
+
+use super::StatusError;
 
 const BINARY: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
     NO_PAD.with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-fn exhausted() -> CallError<Error> {
-    ProtocolError::from(MetadataError::Limit).into()
+fn exhausted() -> StatusError {
+    MetadataError::Limit.into()
 }
 
-fn decode(value: &[u8], budget: usize) -> Result<Vec<u8>, CallError<Error>> {
+fn decode(value: &[u8], budget: usize) -> Result<Vec<u8>, StatusError> {
     if base64::encoded_len(budget, true).is_some_and(|max| value.len() > max) {
         return Err(exhausted());
     }
-    let bytes = BINARY
-        .decode(value)
-        .map_err(|_| invalid(GrpcError::Status))?;
+    let bytes = BINARY.decode(value).map_err(|_| StatusError::Invalid)?;
     if bytes.len() > budget {
         return Err(exhausted());
     }
     Ok(bytes)
 }
 
-pub(super) fn validate(value: &[u8], limits: &Limits) -> Result<(), CallError<Error>> {
+pub(super) fn validate(value: &[u8], limits: &Limits) -> Result<(), StatusError> {
     decode(value, limits.max_error_bytes.min(limits.max_header_bytes))?;
     Ok(())
 }
 
-pub(super) fn parse(value: &[u8], limits: &Limits) -> Result<Vec<ErrorDetail>, CallError<Error>> {
+pub(super) fn parse(value: &[u8], limits: &Limits) -> Result<Vec<ErrorDetail>, StatusError> {
     let bytes = decode(value, limits.max_error_bytes)?;
     let rich: RichStatus = match limits.decode.decode_from_slice(&bytes) {
         Ok(rich) => rich,
@@ -78,7 +73,7 @@ pub(super) fn encode(
     status: &Status,
     code: i32,
     limits: &Limits,
-) -> Result<Option<String>, CallError<Error>> {
+) -> Result<Option<String>, StatusError> {
     if status.details.is_empty() {
         return Ok(None);
     }

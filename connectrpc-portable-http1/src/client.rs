@@ -19,6 +19,11 @@ use embedded_io_async::{ErrorType, Read, Write};
 
 use crate::{Error, FIELDS, Input, MAX_CHUNK, Timer, fields, framing, wire};
 
+#[cfg(feature = "grpc-web")]
+mod web;
+#[cfg(feature = "grpc-web")]
+pub use web::{GrpcWebClient, GrpcWebReceive};
+
 #[derive(Default)]
 struct Stop {
     stopped: Cell<bool>,
@@ -317,7 +322,7 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> Client<'_, R, W, T> {
             .await?;
         write_body(&mut send, request.body).await?;
         receive
-            .read_head::<unary::CallError<_>>(|status, fields| response.set_head(status, fields))
+            .read_head::<unary::CallError<_>, _>(|status, fields| response.set_head(status, fields))
             .await?;
         response.read(&mut receive).await
     }
@@ -455,10 +460,10 @@ impl<R: Read, W, T: Timer> BodyRead for Receive<'_, R, W, T> {
 }
 
 impl<R: Read, W, T: Timer> Receive<'_, R, W, T> {
-    async fn read_head<E>(
+    async fn read_head<E, H>(
         &mut self,
-        accept: impl FnOnce(u16, &[Header<'_>]) -> Result<(), ProtocolError>,
-    ) -> Result<(), E>
+        accept: impl FnOnce(u16, &[Header<'_>]) -> Result<H, ProtocolError>,
+    ) -> Result<H, E>
     where
         E: From<BodyError<Error<R::Error>>> + From<ProtocolError>,
     {
@@ -471,7 +476,7 @@ impl<R: Read, W, T: Timer> Receive<'_, R, W, T> {
             bytes: [0; 256],
             unread: 0..0,
         };
-        let kind = loop {
+        let (kind, accepted) = loop {
             let mut http = ResponseHeaders::<FIELDS>::new();
             self.rx
                 .run(http.receive(scratch, &mut reader, true), &self.clock)
@@ -490,15 +495,15 @@ impl<R: Read, W, T: Timer> Receive<'_, R, W, T> {
                 .collect();
             let kind = framing(fields.iter().copied(), BodyType::Raw)
                 .map_err(|e| BodyError::Transport(wire(e)))?;
-            accept(http.code, &fields)?;
+            let accepted = accept(http.code, &fields)?;
             if http.code != 200 {
                 self.tx.stop();
             }
-            break kind;
+            break (kind, accepted);
         };
         self.body =
             Some(Input::new(kind, scratch, 0, reader).map_err(|e| BodyError::Transport(wire(e)))?);
-        Ok(())
+        Ok(accepted)
     }
 }
 

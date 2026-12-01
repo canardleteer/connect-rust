@@ -17,6 +17,8 @@ unary = ["dep:base64"]
 streaming = ["dep:base64"]
 bidirectional = ["streaming"]
 json = ["buffa/json"]
+grpc-status = ["streaming", "dep:buffa-types", "dep:connectrpc-types", "dep:percent-encoding"]
+grpc-web = ["grpc-status", "bidirectional"]
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
@@ -25,6 +27,10 @@ bytes = { version = "1.6.1", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = { version = "2", default-features = false }
+
+buffa-types = { version = "0.9.2", default-features = false, optional = true }
+connectrpc-types = { version = "0.9.0", path = "../connectrpc-types", default-features = false, optional = true }
+percent-encoding = { version = "2.3", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 buffa-types = { version = "0.9.2", default-features = false, features = ["json"] }

@@ -12,16 +12,12 @@ categories = ["network-programming", "no-std"]
 resolver = "2"
 
 [features]
-grpc = ["dep:base64", "dep:buffa", "dep:buffa-types", "dep:connectrpc-types", "dep:percent-encoding"]
+grpc = ["connectrpc-portable/grpc-status"]
+grpc-web = ["connectrpc-portable/grpc-web"]
 unary = ["connectrpc-portable/unary"]
 
 [dependencies]
-base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }
-buffa = { version = "0.9.2", default-features = false, optional = true }
-buffa-types = { version = "0.9.2", default-features = false, optional = true }
 connectrpc-portable = { version = "0.9.0", path = "../connectrpc-portable", default-features = false, features = ["bidirectional"] }
-connectrpc-types = { version = "0.9.0", path = "../connectrpc-types", default-features = false, optional = true }
 h2-net = { version = "=0.3.1", default-features = false }
 http-net = { version = "=0.10.0", default-features = false }
-percent-encoding = { version = "2.3", default-features = false, features = ["alloc"], optional = true }
 thiserror = { version = "2", default-features = false }

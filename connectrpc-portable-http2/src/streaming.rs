@@ -134,6 +134,28 @@ impl ClientStreamTransport for Dial {
     }
 }
 
+#[cfg(any(feature = "grpc", feature = "grpc-web"))]
+impl Rx<Client> {
+    pub(super) async fn wait_response_progress(
+        &mut self,
+        single_request: bool,
+    ) -> Result<(), BodyError<Error>> {
+        // Leading headers alone leave the request writer running.
+        poll_fn(|cx| {
+            let mut state = self.endpoint.state.borrow_mut();
+            let slot = state.slot(self.id)?;
+            slot.error()?;
+            if slot.inbound_end || slot.queued.len != 0 || (single_request && slot.outbound_end) {
+                return Poll::Ready(Ok(()));
+            }
+            super::watch(&mut slot.reader, cx);
+            Poll::Pending
+        })
+        .await
+        .map_err(BodyError::Transport)
+    }
+}
+
 impl UploadResponse for Rx<Client> {
     async fn complete(
         self,

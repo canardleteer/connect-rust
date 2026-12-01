@@ -2,10 +2,11 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{future::poll_fn, pin::pin, str, task::Poll, time::Duration};
+use core::{future::poll_fn, pin::pin, str, task::Poll};
 
 use connectrpc_portable::{
     Code, Header, Limits, Metadata, MetadataError, Status, Timeout,
+    grpc_status::{self, StatusError, TIMEOUT, format_timeout, metadata, reserved},
     streaming::{
         CallError, EndStream, ProtocolError, Request, ResponseHead, ResponseTransport,
         UploadRequest, WireResponseHead,
@@ -15,40 +16,14 @@ use connectrpc_portable::{
 };
 use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode, utf8_percent_encode};
 
 use crate::{Endpoint, Error, Fields, Rx, Tx, header_views, wake, watch};
 
-mod detail;
 mod streaming;
 pub use streaming::GrpcStreamingExchange;
 
 const MEDIA: Header<'static> = Header::new("content-type", b"application/grpc");
 const CONNECT_PROTO: &[u8] = b"application/connect+proto";
-const STATUS: &str = "grpc-status";
-const MESSAGE: &str = "grpc-message";
-const DETAILS: &str = "grpc-status-details-bin";
-const TIMEOUT: &str = "grpc-timeout";
-const MESSAGE_ESCAPE: &AsciiSet = &CONTROLS.add(b'%');
-const CODES: [Code; 16] = [
-    Code::Canceled,
-    Code::Unknown,
-    Code::InvalidArgument,
-    Code::DeadlineExceeded,
-    Code::NotFound,
-    Code::AlreadyExists,
-    Code::PermissionDenied,
-    Code::ResourceExhausted,
-    Code::FailedPrecondition,
-    Code::Aborted,
-    Code::OutOfRange,
-    Code::Unimplemented,
-    Code::Internal,
-    Code::Unavailable,
-    Code::DataLoss,
-    Code::Unauthenticated,
-];
-
 /// Invalid fields in a native gRPC exchange.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -83,18 +58,14 @@ fn invalid(error: GrpcError) -> CallError<Error> {
 }
 
 fn single<'a>(fields: &[Header<'a>], name: &str) -> Result<Option<&'a [u8]>, GrpcError> {
-    let mut found = fields
-        .iter()
-        .filter(|field| field.name.eq_ignore_ascii_case(name));
-    let value = found.next().map(|field| field.value);
-    if found.next().is_some() {
-        return Err(if name == STATUS || name == MESSAGE || name == DETAILS {
-            GrpcError::Status
-        } else {
-            GrpcError::Headers
-        });
+    grpc_status::single(fields, name).map_err(|()| GrpcError::Headers)
+}
+
+fn status_error(error: StatusError) -> CallError<Error> {
+    match error {
+        StatusError::Invalid => invalid(GrpcError::Status),
+        StatusError::Protocol(error) => error.into(),
     }
-    Ok(value)
 }
 
 fn check_head(fields: &[Header<'_>]) -> Result<(), GrpcError> {
@@ -123,95 +94,6 @@ fn check_head(fields: &[Header<'_>]) -> Result<(), GrpcError> {
         }
     }
     Ok(())
-}
-
-fn reserved(name: &str) -> bool {
-    ["grpc-", "connect-", "trailer-"].into_iter().any(|prefix| {
-        name.get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-    }) || [
-        "content-type",
-        "content-length",
-        "content-encoding",
-        "accept-encoding",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "host",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ]
-    .into_iter()
-    .any(|field| field.eq_ignore_ascii_case(name))
-}
-
-fn metadata(fields: &[Header<'_>], terminal: bool) -> Result<Metadata, ProtocolError> {
-    let mut metadata = Metadata::default();
-    for &Header { name, value } in fields {
-        if !reserved(name) || (terminal && name == DETAILS) {
-            let value = str::from_utf8(value).map_err(|_| MetadataError::Invalid)?;
-            metadata.append(name, value)?;
-        }
-    }
-    Ok(metadata)
-}
-
-fn timeout(value: &[u8]) -> Result<Timeout, GrpcError> {
-    let (unit, digits) = value.split_last().ok_or(GrpcError::Timeout)?;
-    if digits.is_empty() || digits.len() > 8 || !digits.iter().all(u8::is_ascii_digit) {
-        return Err(GrpcError::Timeout);
-    }
-    let count = digits
-        .iter()
-        .fold(0u64, |value, digit| value * 10 + u64::from(digit - b'0'));
-    let duration = match unit {
-        b'H' => Duration::from_secs(count * 3600),
-        b'M' => Duration::from_secs(count * 60),
-        b'S' => Duration::from_secs(count),
-        b'm' => Duration::from_millis(count),
-        b'u' => Duration::from_micros(count),
-        b'n' => Duration::from_nanos(count),
-        _ => return Err(GrpcError::Timeout),
-    };
-    duration.try_into().map_err(|_| GrpcError::Timeout)
-}
-
-fn format_timeout(timeout: Timeout) -> String {
-    let ms = timeout.duration().as_millis();
-    if ms <= 99_999_999 {
-        alloc::format!("{ms}m")
-    } else {
-        alloc::format!("{}S", ms.div_ceil(1000))
-    }
-}
-
-fn decode_status(fields: &[Header<'_>], limits: &Limits) -> Result<EndStream, CallError<Error>> {
-    let number = single(fields, STATUS)
-        .map_err(invalid)?
-        .and_then(|value| str::from_utf8(value).ok())
-        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|value| value.parse::<u32>().ok())
-        .ok_or_else(|| invalid(GrpcError::Status))?;
-    let message = single(fields, MESSAGE).map_err(invalid)?;
-    let details = single(fields, DETAILS).map_err(invalid)?;
-    if number == 0 && details.is_some() {
-        return Err(invalid(GrpcError::Status));
-    }
-    let mut error = number.checked_sub(1).map(|index| {
-        let mut status = Status::new(CODES.get(index as usize).copied().unwrap_or(Code::Unknown));
-        status.message =
-            message.map(|value| percent_decode(value).decode_utf8_lossy().into_owned());
-        status
-    });
-    if let (Some(status), Some(details)) = (&mut error, details) {
-        status.details = detail::parse(details, limits)?;
-    }
-    Ok(EndStream {
-        error,
-        metadata: metadata(fields, true)?,
-    })
 }
 
 #[derive(Default)]
@@ -375,7 +257,7 @@ impl GrpcRx {
         limits
             .check_headers(views.iter().copied())
             .map_err(ProtocolError::from)?;
-        decode_status(&views, limits)
+        grpc_status::decode_status(&views, limits).map_err(status_error)
     }
 }
 
@@ -524,7 +406,12 @@ fn request_fields<'a>(
         .map_err(ProtocolError::from)?;
     check_head(&fields).map_err(invalid)?;
     let wire_timeout = single(&fields, TIMEOUT)
-        .and_then(|value| value.map(timeout).transpose())
+        .and_then(|value| {
+            value
+                .map(grpc_status::timeout)
+                .transpose()
+                .map_err(|()| GrpcError::Timeout)
+        })
         .map_err(invalid)?;
     Ok((fields, wire_timeout))
 }
@@ -609,55 +496,11 @@ impl ResponseTransport for GrpcTx {
         end: &EndStream,
         limits: &Limits,
     ) -> Result<(), CallError<Error>> {
-        let number = end.error.as_ref().map_or(0, |error| {
-            CODES
-                .iter()
-                .position(|&code| code == error.code)
-                .unwrap_or(1)
-                + 1
-        });
-        let number_text = number.to_string();
-        let message = end
-            .error
-            .as_ref()
-            .and_then(|status| status.message.as_deref());
-        if message.is_some_and(|value| value.len() > limits.max_header_bytes) {
-            return Err(ProtocolError::from(MetadataError::Limit).into());
-        }
-        let message = message.map(|value| utf8_percent_encode(value, MESSAGE_ESCAPE).to_string());
-        let explicit_details = end.metadata.iter().filter(|field| field.name == DETAILS);
-        let mut explicit_details = explicit_details.map(|field| field.value);
-        let explicit = explicit_details.next();
-        if explicit_details.next().is_some() || (end.error.is_none() && explicit.is_some()) {
-            return Err(invalid(GrpcError::Status));
-        }
-        let details = match (&end.error, explicit) {
-            (_, Some(value)) => {
-                detail::validate(value, limits)?;
-                None
-            }
-            (Some(status), None) => detail::encode(status, number as i32, limits)?,
-            _ => None,
-        };
-        let metadata = end
-            .metadata
-            .iter()
-            .filter(|field| !reserved(field.name) || field.name == DETAILS);
+        let terminal = grpc_status::encode_status(end, limits).map_err(status_error)?;
         let fields: Vec<_> = (!self.started)
             .then_some(MEDIA)
             .into_iter()
-            .chain([Header::new(STATUS, number_text.as_bytes())])
-            .chain(
-                message
-                    .as_ref()
-                    .map(|text| Header::new(MESSAGE, text.as_bytes())),
-            )
-            .chain(
-                details
-                    .as_ref()
-                    .map(|value| Header::new(DETAILS, value.as_bytes())),
-            )
-            .chain(metadata)
+            .chain(terminal.iter())
             .collect();
         limits
             .check_headers(fields.iter().copied())

@@ -21,7 +21,11 @@ use edge_http::{BodyType, io::Body};
 use embedded_io_async::{ErrorType, Read, Write};
 
 pub use client::{Client, Receive, Send};
+#[cfg(feature = "grpc-web")]
+pub use client::{GrpcWebClient, GrpcWebReceive};
 pub use edge_http::io::Error;
+#[cfg(feature = "grpc-web")]
+pub use server::accept_grpc_web;
 pub use server::{RequestBody, ResponseBody, Server, accept};
 #[cfg(feature = "unary")]
 pub use server::{UnaryBody, UnaryError, accept_unary, accept_unary_with_get};

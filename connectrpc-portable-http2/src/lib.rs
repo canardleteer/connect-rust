@@ -51,6 +51,11 @@ mod streaming;
 mod unary;
 #[cfg(all(feature = "grpc", feature = "unary"))]
 pub use grpc::GrpcUnaryError;
+#[cfg(feature = "grpc-web")]
+mod web;
+#[cfg(feature = "grpc-web")]
+pub use web::{GrpcWebDial, GrpcWebExchange, GrpcWebRx};
+
 #[cfg(feature = "grpc")]
 pub use grpc::{GrpcDial, GrpcError, GrpcExchange, GrpcRx, GrpcStreamingExchange, GrpcTx};
 pub use streaming::StreamingExchange;

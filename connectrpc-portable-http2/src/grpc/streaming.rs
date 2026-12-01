@@ -1,5 +1,3 @@
-use core::{future::poll_fn, task::Poll};
-
 use connectrpc_portable::{
     Limits, Metadata,
     streaming::{
@@ -7,7 +5,7 @@ use connectrpc_portable::{
         ProtocolError, RequestBody, RequestCompletion, ResponseHead, ResponseTransport,
         ServerTransport, UploadRequest, UploadResponse, WireRequest, WireResponseHead,
     },
-    transport::{BodyError, BodyRead, BodyWrite, TransportError},
+    transport::{BodyRead, BodyWrite, TransportError},
 };
 use h2_net::conn::Server;
 
@@ -15,7 +13,6 @@ use super::{CONNECT_PROTO, GrpcDial, GrpcExchange, GrpcRx, GrpcTx};
 use crate::{
     Error, Rx,
     streaming::{exchange_head, stream_write_failed},
-    watch,
 };
 
 impl ClientTransport for GrpcDial {
@@ -91,24 +88,9 @@ impl GrpcRx {
         if head.0 != 200 {
             return Ok(head);
         }
-        // Leading metadata leaves the writer running. DATA or END_STREAM
-        // allows it to stop early. Single-request calls can also yield the
-        // head as soon as their writer finishes.
-        poll_fn(|cx| {
-            let mut state = self.receive.endpoint.state.borrow_mut();
-            let slot = state.slot(self.receive.id)?;
-            slot.error()?;
-            if slot.inbound_end
-                || slot.queued.len != 0
-                || (matches!(ready, HeadReady::RequestOrResponse) && slot.outbound_end)
-            {
-                return Poll::Ready(Ok(()));
-            }
-            watch(&mut slot.reader, cx);
-            Poll::Pending
-        })
-        .await
-        .map_err(BodyError::Transport)?;
+        self.receive
+            .wait_response_progress(matches!(ready, HeadReady::RequestOrResponse))
+            .await?;
         Ok(head)
     }
 }

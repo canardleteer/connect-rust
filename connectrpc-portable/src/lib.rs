@@ -12,6 +12,10 @@ pub mod binary;
 mod codec;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod context;
+#[cfg(feature = "grpc-status")]
+pub mod grpc_status;
+#[cfg(feature = "grpc-web")]
+pub mod grpc_web;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod interceptor;
 mod limits;

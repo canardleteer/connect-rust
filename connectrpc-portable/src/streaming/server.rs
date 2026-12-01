@@ -155,6 +155,25 @@ impl<'a> Request<'a> {
         })
     }
 
+    #[cfg(feature = "grpc-web")]
+    pub(crate) const fn from_framed(
+        path: alloc::string::String,
+        headers: Metadata,
+        codec: Codec,
+        timeout: Option<Timeout>,
+        limits: &'a Limits,
+    ) -> Self {
+        Self {
+            path,
+            headers,
+            codec,
+            timeout,
+            limits,
+            context: None,
+            message_flags_only: true,
+        }
+    }
+
     /// The case-sensitive procedure path.
     pub fn path(&self) -> &str {
         &self.path

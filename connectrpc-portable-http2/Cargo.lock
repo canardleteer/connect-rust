@@ -45,7 +45,10 @@ version = "0.9.0"
 dependencies = [
  "base64",
  "buffa",
+ "buffa-types",
  "bytes",
+ "connectrpc-types",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror",
@@ -55,14 +58,9 @@ dependencies = [
 name = "connectrpc-portable-http2"
 version = "0.9.0"
 dependencies = [
- "base64",
- "buffa",
- "buffa-types",
  "connectrpc-portable",
- "connectrpc-types",
  "h2-net",
  "http-net",
- "percent-encoding",
  "thiserror",
 ]
 
