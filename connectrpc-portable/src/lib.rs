@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod binary;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod codec;
+pub mod connection;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod context;
 #[cfg(feature = "grpc-status")]

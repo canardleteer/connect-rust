@@ -1,17 +1,17 @@
 use alloc::{string::ToString, vec::Vec};
 use core::cell::Cell;
 
-#[cfg(feature = "unary")]
-use connectrpc_portable::unary;
 use connectrpc_portable::{
     Header, Limits,
-    compression::{CompressionConfig, Encoding},
+    compression::CompressionConfig,
     streaming::{
         ConnectionDisposition, Request, RequestError, ResponseTransport, ServerTransport,
         WireResponseHead,
     },
     transport::{BodyRead, BodyWrite, TransportError},
 };
+#[cfg(feature = "unary")]
+use connectrpc_portable::{compression::Encoding, unary};
 use edge_http::{BodyType, RequestHeaders, io::SendBody};
 use embedded_io_async::{ErrorType, Read, Write};
 

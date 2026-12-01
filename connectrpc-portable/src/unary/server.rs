@@ -258,6 +258,14 @@ impl<'a> Request<'a> {
         self.is_get
     }
 
+    /// The HTTP authority supplied by the adapter as the `Host` header.
+    pub fn authority(&self) -> Option<&'a [u8]> {
+        self.headers
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case("host"))
+            .map(|field| field.value)
+    }
+
     /// Iterate over the request's custom metadata.
     pub fn metadata(&self) -> impl Iterator<Item = Header<'a>> {
         self.headers
