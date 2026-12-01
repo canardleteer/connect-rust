@@ -12,11 +12,11 @@ use h2_net::conn::{Client, Role, Server};
 
 use crate::{Dial, Endpoint, Error, MAX_OUTPUT};
 
-/// A caller-provided cleartext socket for the portable HTTP/2 driver.
+/// A caller-provided socket for the portable HTTP/2 driver.
 ///
 /// Register a waker on `Pending`. Reads and writes report the transferred
-/// count. A successful write makes its bytes available to the peer without
-/// a separate flush. Methods must not re-enter the endpoint.
+/// count. Buffered transports, including TLS, must implement `poll_flush`.
+/// Methods must not re-enter the endpoint.
 pub trait Socket {
     /// The platform socket error.
     type Error;
@@ -34,6 +34,11 @@ pub trait Socket {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<Result<usize, Self::Error>>;
+
+    /// Flush previously accepted writes. Unbuffered sockets are always ready.
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// An HTTP/2 socket or protocol failure.
@@ -43,7 +48,7 @@ pub enum DriverError<E> {
     /// The socket read failed.
     #[error("HTTP/2 socket read failed")]
     Read(#[source] E),
-    /// The socket write failed.
+    /// The socket write or flush failed.
     #[error("HTTP/2 socket write failed")]
     Write(#[source] E),
     /// The HTTP/2 engine rejected the exchange.
@@ -75,10 +80,12 @@ pub enum SetupError<C, E> {
     Handshake(#[source] DriverError<E>),
 }
 
-/// Owns a cleartext HTTP/2 socket. Drive it on the same executor thread as
+/// Owns an HTTP/2 socket. Drive it on the same executor thread as
 /// its endpoint. Dropping the driver releases the socket and notifies calls.
 pub struct Driver<S, R: Role = Client> {
     socket: S,
+    needs_flush: bool,
+    read_eof: bool,
     // Fields drop in declaration order: release the socket before marking
     // the endpoint closed and waking calls that can now reserve a slot.
     retire: Retire<R>,
@@ -95,7 +102,8 @@ enum Drive {
 
 impl Dial {
     /// Complete routing and the HTTP/2 handshake under one absolute deadline.
-    /// `connect` supplies the logical authority and the connected socket.
+    /// `connect` supplies the scheme, authority, and connected socket after
+    /// any caller-managed TLS handshake and certificate verification.
     /// Readiness requires valid peer SETTINGS, the peer's acknowledgment of
     /// our SETTINGS, and transmission of the client's handshake output.
     /// Poll the returned driver alongside generated calls.
@@ -106,11 +114,8 @@ impl Dial {
     ) -> Result<(Self, Driver<S>), EstablishError<SetupError<E, S::Error>>> {
         establish_until(timer, deadline, async {
             let Connected { authority, socket } = connect.await.map_err(SetupError::Connect)?;
-            let dial = Self::new(authority.as_str().into());
-            let mut driver = Driver {
-                socket,
-                retire: Retire(dial.endpoint.clone()),
-            };
+            let dial = Self::with_authority(authority);
+            let mut driver = Driver::new(socket, dial.endpoint.clone());
             poll_fn(|cx| driver.poll_io(cx, Drive::Establish))
                 .await
                 .map_err(SetupError::Handshake)?;
@@ -121,19 +126,25 @@ impl Dial {
 }
 
 impl<S: Socket> Driver<S, Server> {
-    /// Pair an accepted cleartext socket with a server endpoint.
+    /// Pair an accepted socket with a server endpoint.
     /// Drive the socket alongside calls accepted from the endpoint.
     pub fn server(socket: S) -> (Endpoint<Server>, Self) {
         let endpoint = Endpoint::server();
-        let driver = Self {
-            socket,
-            retire: Retire(endpoint.clone()),
-        };
+        let driver = Self::new(socket, endpoint.clone());
         (endpoint, driver)
     }
 }
 
 impl<S: Socket, R: Role> Driver<S, R> {
+    fn new(socket: S, endpoint: Endpoint<R>) -> Self {
+        Self {
+            socket,
+            needs_flush: false,
+            read_eof: false,
+            retire: Retire(endpoint),
+        }
+    }
+
     /// Inspect the endpoint or retain a shared handle before driving it.
     pub fn endpoint(&self) -> &Endpoint<R> {
         &self.retire.0
@@ -190,23 +201,43 @@ impl<S: Socket, R: Role> Driver<S, R> {
                 Poll::Ready(Ok(_)) => Err(DriverError::Progress),
                 Poll::Ready(Err(error)) => Err(DriverError::Write(error)),
             })?;
-            if endpoint.is_done() {
-                return if phase == Drive::Establish {
+            self.needs_flush |= written != 0;
+            let output_len = endpoint.output_len();
+            // A buffered writer may need a flush to accept further bytes.
+            let flushed = if self.needs_flush
+                && (output_len == 0 || written == 0)
+                && let Poll::Ready(result) = self.socket.poll_flush(cx)
+            {
+                result.map_err(DriverError::Write)?;
+                self.needs_flush = false;
+                true
+            } else {
+                false
+            };
+            let done = endpoint.is_done();
+            if !self.needs_flush && (done || self.read_eof) {
+                return if phase == Drive::Establish || (phase == Drive::Shutdown && !done) {
                     Poll::Ready(Err(DriverError::Closed))
                 } else {
                     Poll::Ready(Ok(()))
                 };
             }
-            let output_len = endpoint.output_len();
-            if phase == Drive::Establish && output_len == 0 && endpoint.is_ready() {
+            if phase == Drive::Establish
+                && !self.needs_flush
+                && output_len == 0
+                && endpoint.is_ready()
+            {
                 return Poll::Ready(Ok(()));
             }
-            if output_len < MAX_OUTPUT as usize {
+            if !self.read_eof && output_len < MAX_OUTPUT as usize {
                 match self.socket.poll_read(cx, &mut input) {
-                    Poll::Ready(Ok(0)) if phase != Drive::Run || endpoint.active().1 != 0 => {
+                    Poll::Ready(Ok(0))
+                        if !done && (phase != Drive::Run || endpoint.active().1 != 0) =>
+                    {
                         return Poll::Ready(Err(DriverError::Closed));
                     }
-                    Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(0)) if !self.needs_flush => return Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(0)) => self.read_eof = true,
                     Poll::Ready(Ok(count)) => {
                         let bytes = input.get(..count).ok_or(DriverError::Progress)?;
                         endpoint.input(bytes)?;
@@ -216,7 +247,7 @@ impl<S: Socket, R: Role> Driver<S, R> {
                     Poll::Pending => {}
                 }
             }
-            if written == 0 {
+            if written == 0 && !flushed {
                 return Poll::Pending;
             }
         }
@@ -228,5 +259,62 @@ impl<S: Socket, R: Role> Driver<S, R> {
 impl<R: Role> Drop for Retire<R> {
     fn drop(&mut self) {
         self.0.disconnected();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::task::Waker;
+
+    use super::*;
+
+    struct Buffered {
+        flush: Poll<Result<(), u8>>,
+        writes: usize,
+        reads: usize,
+    }
+
+    impl Socket for Buffered {
+        type Error = u8;
+
+        fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<Result<usize, u8>> {
+            self.reads += 1;
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_write(&mut self, _: &mut Context<'_>, input: &[u8]) -> Poll<Result<usize, u8>> {
+            self.writes += 1;
+            Poll::Ready(Ok(input.len().min(7)))
+        }
+
+        fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<Result<(), u8>> {
+            self.flush
+        }
+    }
+
+    #[test]
+    fn read_eof_preserves_pending_writes_and_flush_errors() {
+        let mut cx = Context::from_waker(Waker::noop());
+        for result in [Ok(()), Err(17)] {
+            let mut driver = Driver::new(
+                Buffered {
+                    flush: Poll::Pending,
+                    writes: 0,
+                    reads: 0,
+                },
+                Endpoint::client(),
+            );
+            assert!(driver.poll_io(&mut cx, Drive::Run).is_pending());
+            assert!(driver.socket.writes > 1);
+            assert_eq!(driver.socket.reads, 1);
+            driver.socket.flush = Poll::Ready(result);
+            let completion = driver.poll_io(&mut cx, Drive::Run);
+            match result {
+                Ok(()) => assert!(matches!(completion, Poll::Ready(Ok(())))),
+                Err(code) => assert!(
+                    matches!(completion, Poll::Ready(Err(DriverError::Write(actual))) if actual == code)
+                ),
+            }
+        }
     }
 }

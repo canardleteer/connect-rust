@@ -2,7 +2,7 @@
 
 //! Single-threaded HTTP/2 for generated Connect calls.
 //!
-//! The caller drives a connected cleartext socket and polls the stream halves
+//! The caller drives a connected socket and polls the stream halves
 //! on the same executor thread. Give each socket its own [`Endpoint`]. Feed
 //! received bytes through [`Endpoint::input`] and pass successful socket writes
 //! to [`Endpoint::output`]. Use [`Endpoint::watch_driver`] before checking socket
@@ -10,6 +10,7 @@
 //! [`Endpoint::disconnected`] when the socket ends, including on driver errors.
 //!
 //! The caller supplies the socket, deadlines, and per-call message storage.
+//! For HTTPS, the caller also configures TLS and verifies certificates.
 //! The adapter bounds connection and stream credit with [`CONFIG`]. It releases
 //! receive credit as the application reads a body and resets individual streams
 //! when their generated calls are canceled.
@@ -31,6 +32,7 @@ use core::{
 
 use connectrpc_portable::{
     Header,
+    connection::{Authority, Scheme},
     streaming::{
         CallError, ResponseHead, ResponseTransport, UploadRequest, WireResponseHead,
         bidirectional::{ClientTransport, ResetStream, ResponseBody},
@@ -40,8 +42,8 @@ use connectrpc_portable::{
 use h2_net::{
     ErrorCode,
     conn::{
-        Client, ClientConn, Config, ConnError, Connection, Event, RequestParts, Role, Scheme,
-        SendError, Server, ServerConn,
+        Client, ClientConn, Config, ConnError, Connection, Event, RequestParts, Role,
+        Scheme as WireScheme, SendError, Server, ServerConn,
     },
     frame::StreamId,
 };
@@ -505,18 +507,20 @@ pub enum Lifecycle {
 /// Shared connection state. Each method releases its borrow before yielding.
 pub struct Endpoint<R: Role> {
     state: Rc<RefCell<State<R>>>,
+    scheme: Scheme,
 }
 
 impl<R: Role> Clone for Endpoint<R> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            scheme: self.scheme,
         }
     }
 }
 
 impl<R: Role> Endpoint<R> {
-    fn new(engine: Connection<R>) -> Self {
+    fn new(engine: Connection<R>, scheme: Scheme) -> Self {
         Self {
             state: Rc::new(RefCell::new(State {
                 engine,
@@ -528,6 +532,7 @@ impl<R: Role> Endpoint<R> {
                 shutdown_pending: false,
                 stats: Stats::default(),
             })),
+            scheme,
         }
     }
 
@@ -708,7 +713,7 @@ impl<R: Role> Endpoint<R> {
 pub struct Dial {
     /// Shared endpoint for the caller's socket driver.
     pub endpoint: Endpoint<Client>,
-    /// Cleartext HTTP authority for outgoing requests.
+    /// HTTP authority for outgoing requests.
     pub authority: String,
 }
 
@@ -720,12 +725,25 @@ enum RequestMethod {
 }
 
 impl Dial {
-    /// Start a client endpoint with the qualified configuration.
+    /// Start a cleartext client endpoint with the qualified configuration.
     pub fn new(authority: String) -> Self {
         Self {
             endpoint: Endpoint::client(),
             authority,
         }
+    }
+
+    /// Start a client endpoint with the scheme and wire authority from `authority`.
+    pub fn with_authority(authority: Authority<'_>) -> Self {
+        Self {
+            endpoint: Endpoint::client_with_scheme(authority.scheme()),
+            authority: authority.as_str().into(),
+        }
+    }
+
+    /// The scheme used by this dial's endpoint for outgoing requests.
+    pub const fn scheme(&self) -> Scheme {
+        self.endpoint.scheme
     }
 
     fn open_stream<'a>(
@@ -775,7 +793,10 @@ impl Endpoint<Client> {
             .send_request(
                 &RequestParts {
                     method,
-                    scheme: Scheme::Http,
+                    scheme: match self.scheme {
+                        Scheme::Http => WireScheme::Http,
+                        Scheme::Https => WireScheme::Https,
+                    },
                     authority,
                     path,
                     fields,
@@ -807,16 +828,20 @@ impl ClientTransport for Dial {
 }
 
 impl Endpoint<Client> {
-    /// Start a client endpoint with the qualified configuration.
+    /// Start a cleartext client endpoint with the qualified configuration.
     pub fn client() -> Self {
-        Self::new(ClientConn::new(CONFIG))
+        Self::client_with_scheme(Scheme::Http)
+    }
+
+    fn client_with_scheme(scheme: Scheme) -> Self {
+        Self::new(ClientConn::new(CONFIG), scheme)
     }
 }
 
 impl Endpoint<Server> {
     /// Start a server endpoint with the qualified configuration.
     pub fn server() -> Self {
-        Self::new(ServerConn::new(CONFIG))
+        Self::new(ServerConn::new(CONFIG), Scheme::Http)
     }
 
     /// Wait for a request head and its read/write halves, or connection end.

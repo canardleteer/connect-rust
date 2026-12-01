@@ -8,7 +8,16 @@ use core::{
 
 use crate::{Elapsed, Timer};
 
-/// A cleartext HTTP authority and its routing information.
+/// The scheme used for HTTP routing and requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scheme {
+    /// HTTP with a default port of 80.
+    Http,
+    /// HTTPS with a default port of 443. The caller supplies the TLS transport.
+    Https,
+}
+
+/// An HTTP authority and its routing information.
 ///
 /// The original spelling, including any explicit port and IPv6 brackets,
 /// is available for the HTTP `Host` or `:authority` field.
@@ -18,17 +27,27 @@ pub struct Authority<'a> {
     host: &'a str,
     port: u16,
     literal: Option<IpAddr>,
+    scheme: Scheme,
 }
 
 /// An invalid hostname, address literal, or port in an HTTP authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("invalid cleartext HTTP authority")]
+#[error("invalid HTTP authority")]
 pub struct InvalidAuthority;
 
 impl<'a> Authority<'a> {
     /// Parse a DNS name, IPv4 address, or bracketed IPv6 address with an
     /// optional decimal port. Cleartext HTTP defaults to port 80.
     pub fn parse(value: &'a str) -> Result<Self, InvalidAuthority> {
+        Self::parse_with_scheme(value, Scheme::Http)
+    }
+
+    /// Parse an authority using the given scheme's default port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidAuthority`] for an invalid host or port.
+    pub fn parse_with_scheme(value: &'a str, scheme: Scheme) -> Result<Self, InvalidAuthority> {
         let (host, port, literal) = if let Some(bracketed) = value.strip_prefix('[') {
             let (host, suffix) = bracketed.split_once(']').ok_or(InvalidAuthority)?;
             let port = if suffix.is_empty() {
@@ -57,19 +76,33 @@ impl<'a> Authority<'a> {
                 port.parse().map_err(|_| InvalidAuthority)?
             }
             Some(_) => return Err(InvalidAuthority),
-            None => 80,
+            None => match scheme {
+                Scheme::Http => 80,
+                Scheme::Https => 443,
+            },
         };
         Ok(Self {
             value,
             host,
             port,
             literal,
+            scheme,
         })
     }
 
     /// The original HTTP authority, independent of the selected route.
     pub const fn as_str(self) -> &'a str {
         self.value
+    }
+
+    /// The host for resolution or certificate verification, without brackets or port.
+    pub const fn host(self) -> &'a str {
+        self.host
+    }
+
+    /// The scheme for routing and HTTP requests.
+    pub const fn scheme(self) -> Scheme {
+        self.scheme
     }
 }
 
@@ -95,6 +128,8 @@ pub trait Connector {
 
     /// Open a socket for `authority`. A resolved address identifies the
     /// current DNS candidate. With `None`, the connector selects the route.
+    /// The connector can use the authority's scheme to establish TLS and its
+    /// host to verify the server certificate before returning the socket.
     /// Dropping the future must cancel pending work and release any socket
     /// it has opened but has yet to return.
     async fn connect(
@@ -223,4 +258,32 @@ pub async fn establish_until<T: Timer, S, E>(
         .until(deadline, setup)
         .await?
         .map_err(EstablishError::Setup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheme_defaults_and_explicit_authorities() {
+        let http = Authority::parse("Example.test").unwrap();
+        assert_eq!(http.scheme(), Scheme::Http);
+        assert_eq!(http.host(), "Example.test");
+        assert_eq!(http.port, 80);
+
+        let https = Authority::parse_with_scheme("Example.test", Scheme::Https).unwrap();
+        assert_eq!(https.scheme(), Scheme::Https);
+        assert_eq!(https.host(), "Example.test");
+        assert_eq!(https.port, 443);
+
+        for scheme in [Scheme::Http, Scheme::Https] {
+            let value = "[2001:0DB8::1]:08443";
+            let explicit = Authority::parse_with_scheme(value, scheme).unwrap();
+            assert_eq!(explicit.as_str(), value);
+            assert_eq!(explicit.host(), "2001:0DB8::1");
+            assert_eq!(explicit.port, 8443);
+            assert_eq!(explicit.literal, Some("2001:db8::1".parse().unwrap()));
+            assert!(Authority::parse_with_scheme("Example.test:", scheme).is_err());
+        }
+    }
 }

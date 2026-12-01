@@ -4,7 +4,7 @@ use core::cell::RefCell;
 
 use connectrpc_portable::{
     Header,
-    connection::Authority,
+    connection::{Authority, Scheme},
     streaming::{CallError, UploadRequest, bidirectional::ClientTransport},
     transport::{BodyError, TransportError},
 };
@@ -12,7 +12,7 @@ use h2_net::conn::{Client, SendError};
 
 use crate::{Dial, Endpoint, Error, RequestMethod, Rx, Tx};
 
-/// A bounded pool of established cleartext connections to one HTTP authority.
+/// A bounded pool of established connections to one scheme and HTTP authority.
 ///
 /// Supply a separate caller-driven socket for each registered endpoint. Pass
 /// `&Pool` to generated Connect clients. Shared references allow simultaneous
@@ -20,6 +20,7 @@ use crate::{Dial, Endpoint, Error, RequestMethod, Rx, Tx};
 /// order. Saturation is immediate and a started stream stays on its connection.
 pub struct Pool<const N: usize> {
     authority: String,
+    scheme: Scheme,
     connections: RefCell<Connections<N>>,
 }
 
@@ -82,6 +83,9 @@ pub enum RegistrationError {
     /// The dial uses a different HTTP authority.
     #[error("HTTP/2 pool authority mismatch")]
     Authority,
+    /// The dial uses a different HTTP scheme.
+    #[error("HTTP/2 pool scheme mismatch")]
+    Scheme,
     /// The endpoint is still handshaking or no longer usable.
     #[error("HTTP/2 endpoint is not ready")]
     NotReady,
@@ -128,6 +132,7 @@ impl<const N: usize> Pool<N> {
     pub fn new(authority: Authority<'_>) -> Self {
         Self {
             authority: authority.as_str().into(),
+            scheme: authority.scheme(),
             connections: RefCell::new(Connections {
                 endpoints: [const { None }; N],
                 reserved: false,
@@ -136,7 +141,7 @@ impl<const N: usize> Pool<N> {
         }
     }
 
-    /// Register an already established dial for the same HTTP authority.
+    /// Register an already established dial for the same scheme and authority.
     /// Use [`Self::reserve`] before dialing to bound the number of live sockets
     /// during setup as well as after registration.
     pub fn register(&mut self, dial: &Dial) -> Result<(), RegistrationError> {
@@ -177,12 +182,16 @@ impl<const N: usize> Pool<N> {
 
     #[cfg(feature = "auto-reconnect")]
     pub(crate) fn authority(&self) -> Authority<'_> {
-        Authority::parse(&self.authority).expect("pool constructed with a valid HTTP authority")
+        Authority::parse_with_scheme(&self.authority, self.scheme)
+            .expect("pool constructed with a valid HTTP authority")
     }
 
     fn check_authority(&self, dial: &Dial) -> Result<(), RegistrationError> {
         if self.authority != dial.authority {
             return Err(RegistrationError::Authority);
+        }
+        if self.scheme != dial.scheme() {
+            return Err(RegistrationError::Scheme);
         }
         Ok(())
     }
