@@ -240,6 +240,8 @@ struct Slot {
     writer_canceled: bool,
     halves: u8,
     reader: Option<Waker>,
+    #[cfg(feature = "grpc")]
+    canceled: Option<Waker>,
     writer: Option<Waker>,
 }
 
@@ -258,6 +260,8 @@ impl Slot {
             writer_canceled: false,
             halves: 2,
             reader: None,
+            #[cfg(feature = "grpc")]
+            canceled: None,
             writer: None,
         }
     }
@@ -282,6 +286,8 @@ impl Slot {
         }
         wake(&mut self.reader);
         wake(&mut self.writer);
+        #[cfg(feature = "grpc")]
+        wake(&mut self.canceled);
     }
 
     fn error(&self) -> Result<(), TransportError<Error>> {
@@ -573,6 +579,8 @@ impl<R: Role> Endpoint<R> {
                 slot.cancel(TransportError::Truncated);
             }
             wake(&mut slot.writer);
+            #[cfg(feature = "grpc")]
+            wake(&mut slot.canceled);
         }
         wake(&mut state.acceptor);
     }

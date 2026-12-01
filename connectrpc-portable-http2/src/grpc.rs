@@ -2,7 +2,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::{str, time::Duration};
+use core::{future::poll_fn, pin::pin, str, task::Poll, time::Duration};
 
 use connectrpc_portable::{
     Code, Header, Limits, Metadata, MetadataError, Status, Timeout,
@@ -17,7 +17,7 @@ use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, utf8_percent_encode};
 
-use crate::{Endpoint, Error, Fields, Rx, Tx, header_views, wake};
+use crate::{Endpoint, Error, Fields, Rx, Tx, header_views, wake, watch};
 
 mod detail;
 mod streaming;
@@ -441,6 +441,31 @@ impl GrpcExchange {
             limits,
         )
         .map_err(|_| invalid(GrpcError::Headers))
+    }
+
+    /// Run a handler until it finishes or the stream is reset or disconnected.
+    ///
+    /// Returns `None` on cancellation, dropping the handler and its resources
+    /// even if it is waiting on application state. A request half-close leaves
+    /// the handler running. Other streams on the connection are unaffected.
+    pub async fn until_canceled<T>(self, dispatch: impl AsyncFnOnce(Self) -> T) -> Option<T> {
+        let endpoint = self.input.endpoint.clone();
+        let id = self.input.id;
+        let mut work = pin!(dispatch(self));
+        poll_fn(|cx| {
+            {
+                let mut state = endpoint.state.borrow_mut();
+                if state.ended {
+                    return Poll::Ready(None);
+                }
+                match state.slot(id) {
+                    Ok(slot) if slot.error.is_none() => watch(&mut slot.canceled, cx),
+                    _ => return Poll::Ready(None),
+                }
+            }
+            work.as_mut().poll(cx).map(Some)
+        })
+        .await
     }
 
     /// Take the independent request reader and native gRPC response writer.
