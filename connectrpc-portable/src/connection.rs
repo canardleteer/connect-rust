@@ -1,6 +1,9 @@
 //! Runtime-independent address resolution and socket establishment.
 
-use core::net::{IpAddr, Ipv6Addr, SocketAddr};
+use core::{
+    convert::Infallible,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
+};
 
 /// A cleartext HTTP authority and its routing information.
 ///
@@ -79,6 +82,25 @@ pub trait Resolver {
     async fn resolve(&self, host: &str, addresses: &mut [IpAddr]) -> Result<usize, Self::Error>;
 }
 
+/// An application-supplied route and socket implementation.
+#[allow(async_fn_in_trait)]
+pub trait Connector {
+    /// The connected socket handed to the HTTP adapter.
+    type Socket;
+    /// The underlying connection failure.
+    type Error;
+
+    /// Open a socket for `authority`. A resolved address identifies the
+    /// current DNS candidate. With `None`, the connector selects the route.
+    /// Dropping the future must cancel pending work and release any socket
+    /// it has opened but has yet to return.
+    async fn connect(
+        &self,
+        authority: Authority<'_>,
+        address: Option<SocketAddr>,
+    ) -> Result<Self::Socket, Self::Error>;
+}
+
 /// The established socket and the authority to use for HTTP requests on it.
 #[derive(Debug)]
 pub struct Connected<'a, S> {
@@ -110,6 +132,9 @@ pub enum ConnectError<R, D> {
         #[source]
         source: D,
     },
+    /// The connector failed to establish a route it selected itself.
+    #[error("direct socket dial failed")]
+    Direct(#[source] D),
 }
 
 /// Open a socket, trying DNS results in order until the first success.
@@ -144,4 +169,29 @@ pub async fn connect<'a, R: Resolver, S, D>(
         }
     }
     Err(failure)
+}
+
+/// Try each resolved route with an application-supplied connector.
+pub async fn connect_with<'a, R: Resolver, C: Connector>(
+    authority: Authority<'a>,
+    resolver: &R,
+    addresses: &mut [IpAddr],
+    connector: &C,
+) -> Result<Connected<'a, C::Socket>, ConnectError<R::Error, C::Error>> {
+    connect(authority, resolver, addresses, async |address| {
+        connector.connect(authority, Some(address)).await
+    })
+    .await
+}
+
+/// Open a socket using the route chosen by the application-supplied connector.
+pub async fn connect_direct<'a, C: Connector>(
+    authority: Authority<'a>,
+    connector: &C,
+) -> Result<Connected<'a, C::Socket>, ConnectError<Infallible, C::Error>> {
+    let socket = connector
+        .connect(authority, None)
+        .await
+        .map_err(ConnectError::Direct)?;
+    Ok(Connected { authority, socket })
 }
