@@ -18,7 +18,7 @@ use connectrpc_portable::{
 use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 
-use crate::{Endpoint, Error, Fields, Rx, Tx, header_views, wake, watch};
+use crate::{Endpoint, Error, Fields, RequestMethod, Rx, Tx, header_views, wake, watch};
 
 mod streaming;
 pub use streaming::GrpcStreamingExchange;
@@ -138,7 +138,7 @@ impl GrpcDial {
             }));
         let (send, receive) = self
             .endpoint
-            .open_stream(&self.authority, path, fields)
+            .open_stream(&self.authority, RequestMethod::Post, path, fields)
             .map_err(BodyError::Transport)?;
         receive
             .endpoint

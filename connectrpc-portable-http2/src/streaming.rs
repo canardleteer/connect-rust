@@ -16,7 +16,7 @@ use connectrpc_portable::{
 use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 
-use crate::{Dial, Endpoint, Error, Pool, Rx, Tx};
+use crate::{Dial, Endpoint, Error, Pool, RequestMethod, Rx, Tx};
 
 impl Endpoint<Server> {
     /// Wait for a stream that can be passed to generated streaming dispatch.
@@ -115,7 +115,7 @@ impl ClientTransport for Dial {
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
         let stream = self
-            .open_stream(request.path, request.headers())
+            .open_stream(RequestMethod::Post, request.path, request.headers())
             .map_err(BodyError::Transport)?;
         download(stream, request, head).await
     }
@@ -134,7 +134,7 @@ impl<const N: usize> ClientTransport for &Pool<N> {
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
         let stream = self
-            .open_stream(request.path, request.headers())
+            .open_stream(RequestMethod::Post, request.path, request.headers())
             .map_err(BodyError::Transport)?;
         download(stream, request, head).await
     }
@@ -165,7 +165,7 @@ impl ClientStreamTransport for Dial {
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
         let stream = self
-            .open_stream(request.path(), request.headers())
+            .open_stream(RequestMethod::Post, request.path(), request.headers())
             .map_err(BodyError::Transport)?;
         upload(stream, source, head).await
     }
@@ -185,7 +185,7 @@ impl<const N: usize> ClientStreamTransport for &Pool<N> {
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
         let stream = self
-            .open_stream(request.path(), request.headers())
+            .open_stream(RequestMethod::Post, request.path(), request.headers())
             .map_err(BodyError::Transport)?;
         upload(stream, source, head).await
     }

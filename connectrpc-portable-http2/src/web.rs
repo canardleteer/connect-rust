@@ -16,7 +16,7 @@ use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 
 use crate::{
-    Endpoint, Error, Fields, Rx, Tx, header_views,
+    Endpoint, Error, Fields, RequestMethod, Rx, Tx, header_views,
     streaming::{exchange_head, stream_write_failed},
 };
 
@@ -44,7 +44,7 @@ impl GrpcWebDial {
     ) -> Result<(Tx<Client>, GrpcWebRx), CallError<Error>> {
         let (write, read) = self
             .endpoint
-            .open_stream(&self.authority, path, fields.iter())
+            .open_stream(&self.authority, RequestMethod::Post, path, fields.iter())
             .map_err(BodyError::Transport)?;
         Ok((write, GrpcWebRx(read)))
     }

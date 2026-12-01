@@ -10,7 +10,7 @@ use connectrpc_portable::{
 };
 use h2_net::conn::{Client, SendError};
 
-use crate::{Dial, Endpoint, Error, Rx, Tx};
+use crate::{Dial, Endpoint, Error, RequestMethod, Rx, Tx};
 
 /// A bounded pool of established cleartext connections to one HTTP authority.
 ///
@@ -189,15 +189,17 @@ impl<const N: usize> Pool<N> {
 
     pub(crate) fn open_stream<'a>(
         &self,
+        method: RequestMethod,
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
-        self.open_stream_fields(path, &fields)
+        self.open_stream_fields(method, path, &fields)
     }
 
     pub(crate) fn open_stream_fields(
         &self,
+        method: RequestMethod,
         path: &str,
         fields: &[(&str, &[u8])],
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
@@ -210,7 +212,7 @@ impl<const N: usize> Pool<N> {
             if !endpoint.is_ready() {
                 continue;
             }
-            match endpoint.open_stream_fields(&self.authority, path, fields) {
+            match endpoint.open_stream_fields(&self.authority, method, path, fields) {
                 Ok(stream) => return Ok(stream),
                 Err(TransportError::Io(Error::Capacity | Error::Engine(SendError::Busy))) => {
                     unavailable = Error::Capacity;
@@ -241,7 +243,7 @@ impl<const N: usize> ClientTransport for &Pool<N> {
         request: UploadRequest<'_>,
     ) -> Result<(Tx<Client>, Rx<Client>), CallError<Error>> {
         Ok(self
-            .open_stream(request.path(), request.headers())
+            .open_stream(RequestMethod::Post, request.path(), request.headers())
             .map_err(BodyError::Transport)?)
     }
 }

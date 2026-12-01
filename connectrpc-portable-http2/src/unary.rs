@@ -2,17 +2,17 @@ use alloc::vec::Vec;
 use connectrpc_portable::{
     Header, Limits,
     compression::{CompressionConfig, Encoding},
-    transport::{BodyError, write_body},
+    transport::{BodyError, BodyRead, TransportError, write_body},
     unary::{
-        self, CallError, ClientTransport, Request, RequestError, ResponseReceiver, WireRequest,
-        WireResponse,
+        self, CallError, ClientTransport, GetError, GetLimits, GetTransport, Request, RequestError,
+        ResponseReceiver, WireRequest, WireResponse,
     },
 };
 use h2_net::conn::{Client, Server};
 use http_net::OwnedRequestHead;
 
 use crate::{
-    Dial, Endpoint, Error, Pool, Rx, Tx, header_views,
+    Dial, Endpoint, Error, Pool, RequestMethod, Rx, Tx, header_views,
     streaming::{body_write_failed, exchange_head},
 };
 
@@ -104,12 +104,94 @@ impl UnaryExchange {
             dispatch(request, &mut self.input)
                 .await?
                 .compress(compression, coding, limits)?;
-        self.output
-            .write_head(reply.status, reply.headers())
-            .map_err(BodyError::Transport)?;
-        write_body(&mut self.output, reply.wire_body()).await?;
-        Ok(())
+        send_reply(&mut self.output, reply).await
     }
+
+    /// Dispatch a unary POST or a cacheable GET. The GET query is decoded
+    /// into `decoded` and the request stream must reach EOF without DATA
+    /// bytes before a prepared GET is passed to generated dispatch.
+    ///
+    /// Drive this future under the caller's deadline, including the wait
+    /// for request EOF. Generated dispatch checks `NO_SIDE_EFFECTS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stream or reply encoding failure.
+    pub async fn dispatch_with_get<'reply>(
+        mut self,
+        limits: &Limits,
+        bounds: GetLimits,
+        decoded: &mut [u8],
+        dispatch: impl AsyncFnOnce(
+            Result<Request<'_>, RequestError>,
+            &mut UnaryBody<'_>,
+        ) -> Result<WireResponse<'reply>, unary::ResponseError>,
+    ) -> Result<(), UnaryError> {
+        let head = self.head.view();
+        let fields: Vec<_> = head
+            .headers()
+            .map(|(name, value)| Header::new(name, value))
+            .collect();
+        let (prepared, mut input) = if head.method_str() == "GET" {
+            match Request::prepare_get(head.target(), &fields, limits, bounds, decoded) {
+                Ok((request, bytes)) => {
+                    if self
+                        .input
+                        .read(&mut [0])
+                        .await
+                        .map_err(BodyError::Transport)?
+                        == 0
+                    {
+                        (Ok(request), UnaryBody::Get(bytes))
+                    } else {
+                        (Err(GetError::Body.into()), UnaryBody::Get(&[]))
+                    }
+                }
+                Err(error) => (Err(error), UnaryBody::Get(&[])),
+            }
+        } else {
+            (
+                Request::prepare(head.method_str(), head.target(), &fields, limits),
+                UnaryBody::Post(&mut self.input),
+            )
+        };
+        let reply = dispatch(prepared, &mut input).await?;
+        send_reply(&mut self.output, reply).await
+    }
+}
+
+/// The request message source supplied by [`UnaryExchange::dispatch_with_get`].
+#[non_exhaustive]
+pub enum UnaryBody<'a> {
+    /// Read a bare unary POST from the HTTP/2 stream.
+    Post(&'a mut Rx<Server>),
+    /// The already decoded bytes of a GET query message.
+    Get(&'a [u8]),
+}
+
+impl BodyRead for UnaryBody<'_> {
+    type Error = Error;
+
+    async fn read(&mut self, output: &mut [u8]) -> Result<usize, TransportError<Error>> {
+        match self {
+            Self::Post(body) => body.read(output).await,
+            Self::Get(bytes) => {
+                let count = output.len().min(bytes.len());
+                let (chunk, rest) = bytes.split_at(count);
+                output[..count].copy_from_slice(chunk);
+                *bytes = rest;
+                Ok(count)
+            }
+        }
+    }
+}
+
+async fn send_reply(output: &mut Tx<Server>, reply: WireResponse<'_>) -> Result<(), UnaryError> {
+    output
+        .write_head(reply.status, reply.headers())
+        .map_err(BodyError::Transport)?;
+    write_body(output, reply.wire_body()).await?;
+    Ok(())
 }
 
 impl ClientTransport for Dial {
@@ -121,9 +203,22 @@ impl ClientTransport for Dial {
         response: &mut ResponseReceiver<'_, '_>,
     ) -> Result<(), CallError<Error>> {
         let stream = self
-            .open_stream(request.path, request.headers())
+            .open_stream(RequestMethod::Post, request.path, request.headers())
             .map_err(BodyError::Transport)?;
-        exchange(stream, request, response).await
+        exchange(stream, Some(request.body), response).await
+    }
+}
+
+impl GetTransport for Dial {
+    async fn exchange_get(
+        &mut self,
+        request: WireRequest<'_>,
+        response: &mut ResponseReceiver<'_, '_>,
+    ) -> Result<(), CallError<Error>> {
+        let stream = self
+            .open_stream(RequestMethod::Get, request.path, request.headers())
+            .map_err(BodyError::Transport)?;
+        exchange(stream, None, response).await
     }
 }
 
@@ -136,23 +231,36 @@ impl<const N: usize> ClientTransport for &Pool<N> {
         response: &mut ResponseReceiver<'_, '_>,
     ) -> Result<(), CallError<Error>> {
         let stream = self
-            .open_stream(request.path, request.headers())
+            .open_stream(RequestMethod::Post, request.path, request.headers())
             .map_err(BodyError::Transport)?;
-        exchange(stream, request, response).await
+        exchange(stream, Some(request.body), response).await
+    }
+}
+
+impl<const N: usize> GetTransport for &Pool<N> {
+    async fn exchange_get(
+        &mut self,
+        request: WireRequest<'_>,
+        response: &mut ResponseReceiver<'_, '_>,
+    ) -> Result<(), CallError<Error>> {
+        let stream = self
+            .open_stream(RequestMethod::Get, request.path, request.headers())
+            .map_err(BodyError::Transport)?;
+        exchange(stream, None, response).await
     }
 }
 
 pub(crate) async fn exchange(
     (mut send, mut receive): (Tx<Client>, Rx<Client>),
-    request: WireRequest<'_>,
+    body: Option<&[u8]>,
     response: &mut ResponseReceiver<'_, '_>,
 ) -> Result<(), CallError<Error>> {
-    let (status, fields) = exchange_head(
-        write_body(&mut send, request.body),
-        async { receive.take_head().await.map_err(BodyError::Transport) },
-        body_write_failed,
-    )
-    .await?;
+    let head = async { receive.take_head().await.map_err(BodyError::Transport) };
+    let (status, fields) = if let Some(body) = body {
+        exchange_head(write_body(&mut send, body), head, body_write_failed).await?
+    } else {
+        head.await?
+    };
     drop(send);
     response.set_head(status, &header_views(&fields))?;
     response.read(&mut receive).await

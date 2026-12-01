@@ -20,7 +20,8 @@ use connectrpc_portable::{
 use h2_net::conn::Client;
 
 use crate::{
-    Dial, Driver, Error, Pool, RegistrationError, Reservation, Rx, SetupError, Socket, Tx,
+    Dial, Driver, Error, Pool, RegistrationError, RequestMethod, Reservation, Rx, SetupError,
+    Socket, Tx,
 };
 
 /// How a generated call requests a replacement when the pool has no ready
@@ -207,11 +208,12 @@ where
 
     async fn open_stream<'a>(
         &self,
+        method: RequestMethod,
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), BodyError<Error>> {
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
-        match self.pool.open_stream_fields(path, &fields) {
+        match self.pool.open_stream_fields(method, path, &fields) {
             Err(TransportError::Io(Error::NoConnection)) => {}
             result => return result.map_err(BodyError::Transport),
         }
@@ -230,7 +232,7 @@ where
             ReconnectPolicy::WaitForOneAttempt => {
                 self.attempt(reservation).await;
                 self.pool
-                    .open_stream_fields(path, &fields)
+                    .open_stream_fields(method, path, &fields)
                     .map_err(BodyError::Transport)
             }
         }
@@ -258,7 +260,9 @@ where
         &self,
         request: UploadRequest<'_>,
     ) -> Result<(Tx<Client>, Rx<Client>), CallError<Error>> {
-        Ok(self.open_stream(request.path(), request.headers()).await?)
+        Ok(self
+            .open_stream(RequestMethod::Post, request.path(), request.headers())
+            .await?)
     }
 }
 
@@ -280,7 +284,9 @@ where
         request: WireRequest<'_>,
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
-        let stream = self.open_stream(request.path, request.headers()).await?;
+        let stream = self
+            .open_stream(RequestMethod::Post, request.path, request.headers())
+            .await?;
         crate::streaming::download(stream, request, head).await
     }
 }
@@ -304,7 +310,9 @@ where
         source: &mut impl RequestBody<Error>,
         head: &mut ResponseHead<'_>,
     ) -> Result<Self::Body<'a>, CallError<Error>> {
-        let stream = self.open_stream(request.path(), request.headers()).await?;
+        let stream = self
+            .open_stream(RequestMethod::Post, request.path(), request.headers())
+            .await?;
         crate::streaming::upload(stream, source, head).await
     }
 }
@@ -324,7 +332,29 @@ where
         request: connectrpc_portable::unary::WireRequest<'_>,
         response: &mut connectrpc_portable::unary::ResponseReceiver<'_, '_>,
     ) -> Result<(), connectrpc_portable::unary::CallError<Error>> {
-        let stream = self.open_stream(request.path, request.headers()).await?;
-        crate::unary::exchange(stream, request, response).await
+        let stream = self
+            .open_stream(RequestMethod::Post, request.path, request.headers())
+            .await?;
+        crate::unary::exchange(stream, Some(request.body), response).await
+    }
+}
+
+#[cfg(feature = "unary")]
+impl<const N: usize, C, T, H> connectrpc_portable::unary::GetTransport for &AutoPool<N, C, T, H>
+where
+    C: Connector,
+    C::Socket: Socket,
+    T: Timer,
+    H: ReconnectHandler<C::Socket, C::Error>,
+{
+    async fn exchange_get(
+        &mut self,
+        request: connectrpc_portable::unary::WireRequest<'_>,
+        response: &mut connectrpc_portable::unary::ResponseReceiver<'_, '_>,
+    ) -> Result<(), connectrpc_portable::unary::CallError<Error>> {
+        let stream = self
+            .open_stream(RequestMethod::Get, request.path, request.headers())
+            .await?;
+        crate::unary::exchange(stream, None, response).await
     }
 }

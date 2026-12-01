@@ -14,6 +14,7 @@
 //! receive credit as the application reads a body and resets individual streams
 //! when their generated calls are canceled.
 //! Enable the `unary` feature for bare-body unary Connect calls.
+//! Use `UnaryExchange::dispatch_with_get` to accept cacheable Connect GET.
 //! Enable `grpc` for native protobuf gRPC, with `unary` for unary calls.
 //! Use [`Dial::establish`] to drive a new client socket through the HTTP/2
 //! handshake under the same deadline as address lookup and dialing.
@@ -70,7 +71,7 @@ pub use web::{GrpcWebDial, GrpcWebExchange, GrpcWebRx};
 pub use grpc::{GrpcDial, GrpcError, GrpcExchange, GrpcRx, GrpcStreamingExchange, GrpcTx};
 pub use streaming::StreamingExchange;
 #[cfg(feature = "unary")]
-pub use unary::{UnaryError, UnaryExchange};
+pub use unary::{UnaryBody, UnaryError, UnaryExchange};
 
 /// Initial receive window per stream, in bytes.
 pub const WINDOW: u32 = 65_535;
@@ -711,6 +712,13 @@ pub struct Dial {
     pub authority: String,
 }
 
+#[derive(Clone, Copy)]
+enum RequestMethod {
+    Post,
+    #[cfg(feature = "unary")]
+    Get,
+}
+
 impl Dial {
     /// Start a client endpoint with the qualified configuration.
     pub fn new(authority: String) -> Self {
@@ -722,10 +730,12 @@ impl Dial {
 
     fn open_stream<'a>(
         &self,
+        method: RequestMethod,
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
-        self.endpoint.open_stream(&self.authority, path, fields)
+        self.endpoint
+            .open_stream(&self.authority, method, path, fields)
     }
 }
 
@@ -733,16 +743,18 @@ impl Endpoint<Client> {
     fn open_stream<'a>(
         &self,
         authority: &str,
+        method: RequestMethod,
         path: &str,
         fields: impl Iterator<Item = Header<'a>>,
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
         let fields: Vec<_> = fields.map(|field| (field.name, field.value)).collect();
-        self.open_stream_fields(authority, path, &fields)
+        self.open_stream_fields(authority, method, path, &fields)
     }
 
     fn open_stream_fields(
         &self,
         authority: &str,
+        method: RequestMethod,
         path: &str,
         fields: &[(&str, &[u8])],
     ) -> Result<(Tx<Client>, Rx<Client>), TransportError<Error>> {
@@ -753,20 +765,27 @@ impl Endpoint<Client> {
         if state.slots.len() == STREAMS {
             return Err(TransportError::Io(Error::Capacity));
         }
+        let (method, end_stream) = match method {
+            RequestMethod::Post => ("POST", false),
+            #[cfg(feature = "unary")]
+            RequestMethod::Get => ("GET", true),
+        };
         let id = state
             .engine
             .send_request(
                 &RequestParts {
-                    method: "POST",
+                    method,
                     scheme: Scheme::Http,
                     authority,
                     path,
                     fields,
                 },
-                false,
+                end_stream,
             )
             .map_err(|error| TransportError::Io(error.into()))?;
-        state.slots.push(Slot::new(id));
+        let mut slot = Slot::new(id);
+        slot.outbound_end = end_stream;
+        state.slots.push(slot);
         wake(&mut state.driver);
         Ok(self.halves(id))
     }
@@ -782,7 +801,7 @@ impl ClientTransport for Dial {
         request: UploadRequest<'_>,
     ) -> Result<(Tx<Client>, Rx<Client>), CallError<Error>> {
         Ok(self
-            .open_stream(request.path(), request.headers())
+            .open_stream(RequestMethod::Post, request.path(), request.headers())
             .map_err(BodyError::Transport)?)
     }
 }
