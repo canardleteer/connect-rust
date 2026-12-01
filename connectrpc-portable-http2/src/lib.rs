@@ -15,6 +15,8 @@
 //! when their generated calls are canceled.
 //! Enable the `unary` feature for bare-body unary Connect calls.
 //! Enable `grpc` for native protobuf gRPC, with `unary` for unary calls.
+//! Use [`Dial::establish`] to drive a new client socket through the HTTP/2
+//! handshake under the same deadline as address lookup and dialing.
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -46,11 +48,13 @@ use http_net::OwnedRequestHead;
 
 #[cfg(feature = "grpc")]
 mod grpc;
+mod setup;
 mod streaming;
 #[cfg(feature = "unary")]
 mod unary;
 #[cfg(all(feature = "grpc", feature = "unary"))]
 pub use grpc::GrpcUnaryError;
+pub use setup::{Driver, DriverError, SetupError, Socket};
 #[cfg(feature = "grpc-web")]
 mod web;
 #[cfg(feature = "grpc-web")]
@@ -543,15 +547,16 @@ impl<R: Role> Endpoint<R> {
         }
         let written = write(state.engine.output())?;
         assert!(written <= available);
+        if written == 0 {
+            return Ok(0);
+        }
         state.engine.consume_output(written);
         let stats = &mut state.stats;
         stats.sent = stats.sent.saturating_add(written);
         stats.shifted = stats.shifted.saturating_add(available - written);
         stats.peak_output = stats.peak_output.max(available);
-        if written != 0 {
-            for slot in &mut state.slots {
-                wake(&mut slot.writer);
-            }
+        for slot in &mut state.slots {
+            wake(&mut slot.writer);
         }
         Ok(written)
     }
