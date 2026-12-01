@@ -394,3 +394,8 @@ mod tests {
         ));
     }
 }
+
+#[cfg(feature = "gzip")]
+mod gzip;
+#[cfg(feature = "gzip")]
+pub use gzip::GzipProvider;

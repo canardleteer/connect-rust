@@ -495,3 +495,6 @@ gRPC, and binary gRPC-Web messages. The default compression threshold is 1,024
 encoded bytes. Compressed input and output have independent request and response
 wire budgets of 8 KiB by default. The existing request, response, and status
 limits apply to decoded data, and unconfigured endpoints use identity.
+
+Enable the `gzip` feature to register the portable `GzipProvider`. It uses
+pure Rust DEFLATE and checks each gzip member before delivering the result.
