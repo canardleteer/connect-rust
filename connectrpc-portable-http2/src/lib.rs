@@ -63,7 +63,7 @@ mod unary;
 #[cfg(all(feature = "grpc", feature = "unary"))]
 pub use grpc::GrpcUnaryError;
 pub use pool::{Pool, RegistrationError, Reservation};
-pub use setup::{Driver, DriverError, SetupError, Socket};
+pub use setup::{Driver, DriverError, InvalidKeepalive, Keepalive, SetupError, Socket};
 #[cfg(feature = "grpc-web")]
 mod web;
 #[cfg(feature = "grpc-web")]
@@ -343,6 +343,7 @@ struct State<R: Role> {
     ended: bool,
     closing: bool,
     shutdown_pending: bool,
+    ping_ack: Option<[u8; 8]>,
     stats: Stats,
 }
 
@@ -480,6 +481,10 @@ impl<R: Role> State<R> {
                         wake(&mut slot.writer);
                     }
                 }
+                Event::PingAck { payload } => {
+                    self.ping_ack = Some(payload);
+                    wake(&mut self.driver);
+                }
                 Event::GoAway { .. } => {
                     self.closing = true;
                     wake(&mut self.acceptor);
@@ -530,6 +535,7 @@ impl<R: Role> Endpoint<R> {
                 ended: false,
                 closing: false,
                 shutdown_pending: false,
+                ping_ack: None,
                 stats: Stats::default(),
             })),
             scheme,
@@ -623,6 +629,20 @@ impl<R: Role> Endpoint<R> {
     /// Number of bytes the driver can write to the socket.
     pub fn output_len(&self) -> usize {
         self.state.borrow().engine.output().len()
+    }
+
+    fn submit_ping(&self, payload: [u8; 8]) -> Option<usize> {
+        let mut state = self.state.borrow_mut();
+        if state.engine.submit_ping(payload) {
+            state.ping_ack = None;
+            Some(state.engine.output().len())
+        } else {
+            None
+        }
+    }
+
+    fn ping_acked(&self, payload: [u8; 8]) -> bool {
+        self.state.borrow().ping_ack == Some(payload)
     }
 
     /// Start a graceful HTTP/2 shutdown. Keep driving the socket until done.

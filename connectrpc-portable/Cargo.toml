@@ -13,8 +13,8 @@ resolver = "2"
 
 [features]
 default = ["unary"]
-unary = ["dep:base64"]
-streaming = ["dep:base64"]
+unary = ["dep:base64", "dep:serde-json-slice"]
+streaming = ["dep:base64", "dep:serde-json-slice"]
 bidirectional = ["streaming"]
 json = ["buffa/json", "dep:serde-json-slice"]
 gzip = ["dep:libflate", "dep:no_std_io2"]

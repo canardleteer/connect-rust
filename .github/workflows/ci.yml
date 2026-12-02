@@ -79,40 +79,75 @@ jobs:
     name: Portable MSRV
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: connectrpc-portable
     steps:
       - uses: actions/checkout@v4
       - name: Read portable MSRV
         id: msrv
         run: |
-          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' connectrpc-portable/Cargo.toml)
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
           targets: thumbv8m.main-none-eabihf,riscv32imac-unknown-none-elf
+          components: clippy
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1 (sha-pinned)
         with:
-          workspaces: connectrpc-portable
-      - run: cargo test --locked --no-default-features
-      - run: cargo test --locked --no-default-features --features streaming
-      - run: cargo test --locked --no-default-features --features bidirectional
-      - run: cargo test --locked --all-features
-      - name: Test the HTTP/1.1 adapter
-        run: cargo test --manifest-path ../connectrpc-portable-http1/Cargo.toml --locked
+          workspaces: |
+            connectrpc-portable
+            connectrpc-portable-http1
+            connectrpc-portable-http2
+            tests/portable-loopback
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (sha-pinned)
+        with:
+          version: ${{ env.PROTOC_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check standalone feature sets
+        run: |
+          for package in connectrpc-portable connectrpc-portable-http1 connectrpc-portable-http2; do
+            manifest="$package/Cargo.toml"
+            case "$package" in
+              connectrpc-portable) features="unary streaming bidirectional json gzip zstd grpc-status grpc-web" ;;
+              connectrpc-portable-http1) features="unary grpc-web" ;;
+              connectrpc-portable-http2) features="auto-reconnect grpc grpc-web unary" ;;
+            esac
+            cargo check --locked --manifest-path "$manifest" --no-default-features
+            for feature in $features; do
+              cargo check --locked --manifest-path "$manifest" --no-default-features --features "$feature"
+            done
+          done
+      - name: Test the portable runtime and both adapters
+        run: |
+          manifest=connectrpc-portable/Cargo.toml
+          cargo test --locked --manifest-path "$manifest" --no-default-features
+          cargo test --locked --manifest-path "$manifest" --no-default-features --features streaming
+          cargo test --locked --manifest-path "$manifest" --no-default-features --features bidirectional
+          cargo test --locked --manifest-path "$manifest" --all-features
+          cargo test --locked --manifest-path connectrpc-portable-http1/Cargo.toml --all-features
+          cargo test --locked --manifest-path connectrpc-portable-http2/Cargo.toml --all-features
       - name: Check portable feature combinations on bare metal
         run: |
+          manifest=connectrpc-portable/Cargo.toml
           for target in thumbv8m.main-none-eabihf riscv32imac-unknown-none-elf; do
-            cargo check --manifest-path ../connectrpc-portable-http1/Cargo.toml --locked --target "$target"
-            cargo check --locked --target "$target" --no-default-features
-            cargo check --locked --target "$target" --features unary
-            cargo check --locked --target "$target" --features unary,json
-            cargo check --locked --target "$target" --no-default-features --features streaming
-            cargo check --locked --target "$target" --no-default-features --features bidirectional,json
+            cargo check --locked --manifest-path connectrpc-portable-http1/Cargo.toml --target "$target" --all-features
+            cargo check --locked --manifest-path connectrpc-portable-http2/Cargo.toml --target "$target" --all-features
+            cargo check --locked --manifest-path "$manifest" --target "$target" --no-default-features
+            cargo check --locked --manifest-path "$manifest" --target "$target" --features unary
+            cargo check --locked --manifest-path "$manifest" --target "$target" --features unary,json
+            cargo check --locked --manifest-path "$manifest" --target "$target" --no-default-features --features streaming
+            cargo check --locked --manifest-path "$manifest" --target "$target" --no-default-features --features bidirectional,json
           done
+      - name: Lint and document the standalone crates
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: |
+          for package in connectrpc-portable connectrpc-portable-http1 connectrpc-portable-http2; do
+            cargo clippy --locked --manifest-path "$package/Cargo.toml" --all-features --all-targets -- -D warnings
+            cargo doc --locked --manifest-path "$package/Cargo.toml" --all-features --no-deps
+          done
+      - name: Test generated calls over loopback
+        run: cargo test --locked --manifest-path tests/portable-loopback/Cargo.toml
 
   clippy:
     name: Clippy

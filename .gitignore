@@ -4,6 +4,8 @@
 /benches/rpc-grpc-rust/Cargo.lock
 /connectrpc-portable/target
 /connectrpc-portable-http1/target
+/connectrpc-portable-http2/target
+/tests/portable-loopback/target
 /conformance/bin/
 
 # User-local Claude Code settings (project-level agents/commands ARE committed)

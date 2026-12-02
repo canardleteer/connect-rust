@@ -1,9 +1,9 @@
-#[cfg(feature = "json")]
-use alloc::vec::Vec;
-
 use buffa::{DecodeError, HasMessageView, view::MessageView};
 #[cfg(feature = "json")]
-use serde_json_slice::{EncodeError, Write};
+use serde_json_slice::EncodeError;
+
+#[cfg(feature = "json")]
+use crate::json_staging::{JsonStaging, StagingError};
 
 #[cfg(any(feature = "unary", feature = "json"))]
 use crate::protocol::JSON;
@@ -183,7 +183,7 @@ impl<M> JsonCodec<M> {
         M: serde::Serialize + serde::de::DeserializeOwned,
     {
         Self {
-            serialize: |message, output| serde_json_slice::to_writer(output, message),
+            serialize: |message, output| output.serialize(message),
             deserialize: |input| serde_json::from_slice(input),
         }
     }
@@ -198,57 +198,15 @@ impl<M> JsonCodec<M> {
         output: &mut [u8],
         limit: usize,
     ) -> Result<usize, JsonError> {
-        let capacity = output.len();
-        let mut staging = JsonStaging {
-            bytes: Vec::new(),
-            capacity: limit.min(capacity),
-            needed: 0,
-        };
-        (self.serialize)(message, &mut staging)
-            .map_err(|error| JsonError::Encode(serde::ser::Error::custom(error)))?;
-        let needed = staging.needed;
-        if needed > limit {
-            return Err(JsonError::WireLimit { needed, limit });
-        }
-        let destination = output
-            .get_mut(..needed)
-            .ok_or(JsonError::OutputTooSmall { needed, capacity })?;
-        destination.copy_from_slice(&staging.bytes);
-        Ok(needed)
-    }
-}
-
-#[cfg(feature = "json")]
-struct JsonStaging {
-    bytes: Vec<u8>,
-    capacity: usize,
-    needed: usize,
-}
-
-#[cfg(feature = "json")]
-impl Write for JsonStaging {
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
-        self.needed = self
-            .needed
-            .checked_add(bytes.len())
-            .ok_or(EncodeError::BufferFull)?;
-        // Keep counting after the message outgrows the staging budget.
-        if self.needed > self.capacity {
-            return Ok(());
-        }
-        if self.needed > self.bytes.capacity() {
-            let new_capacity = self
-                .bytes
-                .capacity()
-                .saturating_mul(2)
-                .max(self.needed)
-                .min(self.capacity);
-            self.bytes
-                .try_reserve_exact(new_capacity - self.bytes.len())
-                .map_err(|_| serde::ser::Error::custom("could not allocate ProtoJSON staging"))?;
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
+        JsonStaging::encode(output, limit, |staging| (self.serialize)(message, staging)).map_err(
+            |error| match error {
+                StagingError::Serialize(error) => JsonError::Encode(error),
+                StagingError::WireLimit { needed, limit } => JsonError::WireLimit { needed, limit },
+                StagingError::OutputTooSmall { needed, capacity } => {
+                    JsonError::OutputTooSmall { needed, capacity }
+                }
+            },
+        )
     }
 }
 

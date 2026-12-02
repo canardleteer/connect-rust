@@ -115,6 +115,41 @@ impl Status {
     }
 
     #[cfg(any(feature = "unary", feature = "streaming"))]
+    pub(crate) fn write_json(
+        &self,
+        output: &mut crate::json_staging::JsonStaging,
+    ) -> Result<(), serde_json_slice::EncodeError> {
+        use serde_json_slice::Write as _;
+
+        // Match the derived wire fields while writing debug numbers directly.
+        output.write_all(br#"{"code":"#)?;
+        output.serialize(&self.code)?;
+        if let Some(message) = &self.message {
+            output.write_all(br#","message":"#)?;
+            output.serialize(message)?;
+        }
+        if !self.details.is_empty() {
+            output.write_all(br#","details":["#)?;
+            for (index, detail) in self.details.iter().enumerate() {
+                if index != 0 {
+                    output.write_all(b",")?;
+                }
+                output.write_all(br#"{"type":"#)?;
+                output.serialize(&detail.type_name)?;
+                output.write_all(br#","value":"#)?;
+                output.serialize(&detail.value)?;
+                if let Some(debug) = &detail.debug {
+                    output.write_all(br#","debug":"#)?;
+                    output.value(debug)?;
+                }
+                output.write_all(b"}")?;
+            }
+            output.write_all(b"]")?;
+        }
+        output.write_all(b"}")
+    }
+
+    #[cfg(any(feature = "unary", feature = "streaming"))]
     pub(crate) fn from_wire(body: &[u8], fallback: Code) -> Self {
         serde_json::from_slice::<WireStatus>(body)
             .map(|received| received.with_fallback(fallback))

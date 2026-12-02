@@ -804,18 +804,17 @@ impl<'a> WireResponse<'a> {
         output: &'a mut [u8],
         metadata: Metadata,
     ) -> Self {
-        let budget = limits.max_error_bytes.min(output.len());
-        let fits = |status: &Status| {
-            serde_json::to_vec(status)
-                .ok()
-                .filter(|bytes| bytes.len() <= budget)
-        };
-        let mut length = 0;
+        let limit = limits.max_error_bytes;
         // Connect permits an omitted body when even the code-only JSON cannot fit.
-        if let Some(bytes) = fits(status).or_else(|| fits(&Status::new(status.code))) {
-            length = bytes.len();
-            output[..length].copy_from_slice(&bytes);
-        }
+        let length = crate::json_staging::JsonStaging::encode(output, limit, |staging| {
+            status.write_json(staging)
+        })
+        .or_else(|_| {
+            crate::json_staging::JsonStaging::encode(output, limit, |staging| {
+                Status::new(status.code).write_json(staging)
+            })
+        })
+        .unwrap_or(0);
         Self {
             status: http,
             body: &output[..length],

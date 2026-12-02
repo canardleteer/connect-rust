@@ -50,6 +50,7 @@ dependencies = [
  "connectrpc-types",
  "percent-encoding",
  "serde",
+ "serde-json-slice",
  "serde_json",
  "thiserror",
 ]
@@ -81,8 +82,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "h2-net"
 version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "638c4fc2b687a882b41c0266ef6f8c602c2076b3e2208300107e3998e5ceed1d"
+source = "git+https://github.com/canardleteer/h2-net.git?rev=d5c133903b2d9b3ee21d0b9014ca53f9fdc70fb4#d5c133903b2d9b3ee21d0b9014ca53f9fdc70fb4"
 dependencies = [
  "http-net",
 ]
@@ -167,6 +167,17 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde-json-slice"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f267743fad35aa291574bb35f45b037990bf99fa30d2e9cf78e1f27a67152185"
+dependencies = [
+ "itoa",
+ "serde",
+ "zmij",
 ]
 
 [[package]]

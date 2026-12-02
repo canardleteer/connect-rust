@@ -19,6 +19,8 @@ pub mod grpc_status;
 pub mod grpc_web;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod interceptor;
+#[cfg(any(feature = "unary", feature = "streaming"))]
+mod json_staging;
 mod limits;
 #[cfg(any(feature = "unary", feature = "streaming"))]
 mod metadata;

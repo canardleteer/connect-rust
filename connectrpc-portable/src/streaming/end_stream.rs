@@ -1,8 +1,13 @@
 use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde_json_slice::Write as _;
 
-use crate::{Code, Header, Limits, Metadata, MetadataError, Status, status::WireStatus};
+use crate::{
+    Code, Header, Limits, Metadata, MetadataError, Status,
+    json_staging::{JsonStaging, StagingError},
+    status::WireStatus,
+};
 
 /// The final JSON envelope of a Connect response stream.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -77,38 +82,78 @@ impl EndStream {
 
     /// Encode terminal JSON into caller storage, returning the bytes written.
     ///
-    /// The serializer uses a temporary allocation from the global heap.
+    /// Staging is capped by the wire limit and the output slice length.
     /// The output slice is only written once the JSON fits both limits.
     ///
     /// # Errors
     ///
     /// Returns an error for a serialization, storage, or budget failure.
     pub fn encode(&self, output: &mut [u8], limits: &Limits) -> Result<usize, EndStreamError> {
-        #[derive(Serialize)]
-        struct Outgoing<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            error: Option<&'a Status>,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-            metadata: BTreeMap<&'a str, Vec<&'a str>>,
+        limits.check_headers(self.metadata.iter())?;
+        JsonStaging::encode(output, limits.max_error_bytes, |staging| {
+            staging.write_all(b"{")?;
+            if let Some(error) = &self.error {
+                staging.write_all(br#""error":"#)?;
+                error.write_json(staging)?;
+            }
+            if self.metadata.pairs().next().is_some() {
+                if self.error.is_some() {
+                    staging.write_all(b",")?;
+                }
+                staging.write_all(br#""metadata":"#)?;
+                staging.serialize(&Trailers(&self.metadata))?;
+            }
+            staging.write_all(b"}")
+        })
+        .map_err(|error| match error {
+            StagingError::Serialize(error) => EndStreamError::Json(error),
+            StagingError::WireLimit { limit, .. } => EndStreamError::Limit(limit),
+            StagingError::OutputTooSmall { capacity, .. } => {
+                EndStreamError::OutputTooSmall(capacity)
+            }
+        })
+    }
+}
+
+struct Trailers<'a>(&'a Metadata);
+
+impl Serialize for Trailers<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Values<'a> {
+            metadata: &'a Metadata,
+            key: &'a str,
         }
 
-        limits.check_headers(self.metadata.iter())?;
-        let mut metadata = BTreeMap::<_, Vec<_>>::new();
-        for (name, value) in self.metadata.pairs() {
-            metadata.entry(name).or_default().push(value);
+        impl Serialize for Values<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(
+                    self.metadata
+                        .pairs()
+                        .filter_map(|(name, value)| (name == self.key).then_some(value)),
+                )
+            }
         }
-        let json = serde_json::to_vec(&Outgoing {
-            error: self.error.as_ref(),
-            metadata,
-        })?;
-        if json.len() > limits.max_error_bytes {
-            return Err(EndStreamError::Limit(limits.max_error_bytes));
+
+        // Metadata stores entries in insertion order. Visit distinct keys in
+        // lexical order and emit each key's values in their original order.
+        let mut map = serializer.serialize_map(None)?;
+        let mut previous = None;
+        while let Some(key) = self
+            .0
+            .pairs()
+            .map(|(name, _)| name)
+            .filter(|name| previous.is_none_or(|previous| *name > previous))
+            .min()
+        {
+            map.serialize_entry(
+                key,
+                &Values {
+                    metadata: self.0,
+                    key,
+                },
+            )?;
+            previous = Some(key);
         }
-        let capacity = output.len();
-        output
-            .get_mut(..json.len())
-            .ok_or(EndStreamError::OutputTooSmall(capacity))?
-            .copy_from_slice(&json);
-        Ok(json.len())
+        map.end()
     }
 }

@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package loopback;
+
+service Echo {
+  rpc RoundTrip (Payload) returns (Payload);
+}
+
+message Payload {
+  string text = 1;
+  int64 counter = 2;
+}

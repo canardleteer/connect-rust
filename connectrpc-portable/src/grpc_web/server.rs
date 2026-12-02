@@ -3,7 +3,7 @@ use alloc::{string::String, vec::Vec};
 use crate::{
     Code, Header, Limits, Metadata, Timeout,
     codec::Codec,
-    compression::{CompressionConfig, CompressionError, Encoding, IDENTITY, grpc_header},
+    compression::{CompressionConfig, Encoding, IDENTITY, grpc_header},
     grpc_status,
     protocol::{check_path, has_media, header},
     streaming::{
@@ -363,7 +363,7 @@ impl Request<'_> {
                             EnvelopeError::Body(
                                 BodyError::Limit(_)
                                 | BodyError::OutputTooSmall(_)
-                                | BodyError::Compression(CompressionError::Limit),
+                                | BodyError::Compression(crate::compression::CompressionError::Limit),
                             ) => Code::ResourceExhausted,
                             EnvelopeError::Body(BodyError::Transport(_)) => {
                                 return Err(CallError::from(error).into());

@@ -2,15 +2,16 @@ use core::{
     future::{Future, poll_fn},
     pin::pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use connectrpc_portable::{
-    Elapsed, Timer,
+    Elapsed, Timeout, Timer,
     connection::{Connected, EstablishError, establish_until},
 };
 use h2_net::conn::{Client, Role, Server};
 
-use crate::{Dial, Endpoint, Error, MAX_OUTPUT};
+use crate::{Dial, Endpoint, Error, Lifecycle, MAX_OUTPUT};
 
 /// A caller-provided socket for the portable HTTP/2 driver.
 ///
@@ -41,6 +42,36 @@ pub trait Socket {
     }
 }
 
+/// Caller-selected HTTP/2 keepalive timing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Keepalive {
+    interval: Timeout,
+    timeout: Timeout,
+}
+
+/// A zero or unrepresentable keepalive duration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("HTTP/2 keepalive durations must be positive and fit in ten decimal milliseconds")]
+pub struct InvalidKeepalive;
+
+impl Keepalive {
+    /// Set the delay before each probe and the budget for completing it.
+    /// Partial milliseconds round up to the next millisecond.
+    ///
+    /// # Errors
+    ///
+    /// Both durations must be positive and representable by [`Timeout`].
+    pub fn new(interval: Duration, timeout: Duration) -> Result<Self, InvalidKeepalive> {
+        if interval.is_zero() || timeout.is_zero() {
+            return Err(InvalidKeepalive);
+        }
+        Ok(Self {
+            interval: interval.try_into().map_err(|_| InvalidKeepalive)?,
+            timeout: timeout.try_into().map_err(|_| InvalidKeepalive)?,
+        })
+    }
+}
+
 /// An HTTP/2 socket or protocol failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -66,6 +97,9 @@ pub enum DriverError<E> {
     /// The absolute deadline elapsed before graceful shutdown completed.
     #[error("HTTP/2 shutdown deadline elapsed")]
     ShutdownDeadline(#[source] Elapsed),
+    /// The absolute deadline elapsed before the probe was flushed and acknowledged.
+    #[error("HTTP/2 keepalive deadline elapsed")]
+    KeepaliveTimeout(#[source] Elapsed),
 }
 
 /// A failure during HTTP/2 connection establishment.
@@ -93,11 +127,26 @@ pub struct Driver<S, R: Role = Client> {
 
 struct Retire<R: Role>(Endpoint<R>);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Drive {
+enum Drive<'a> {
     Establish,
     Run,
     Shutdown,
+    WaitForSetup,
+    WaitForProbe,
+    Probe(&'a mut Probe),
+}
+
+enum Progress {
+    Finished,
+    Ready,
+    Draining,
+    Acknowledged,
+}
+
+struct Probe {
+    payload: [u8; 8],
+    remaining: Option<usize>,
+    flushed: bool,
 }
 
 impl Dial {
@@ -153,7 +202,24 @@ impl<S: Socket, R: Role> Driver<S, R> {
 
     /// Drive the connection until it ends. Cancellation drops the socket.
     pub async fn run(mut self) -> Result<(), DriverError<S::Error>> {
-        poll_fn(|cx| self.poll_io(cx, Drive::Run)).await
+        self.drive().await
+    }
+
+    /// Drive the connection with periodic PING probes after HTTP/2 setup.
+    ///
+    /// Each probe has one deadline covering output capacity, writes, flush
+    /// and its matching acknowledgment. Timeout retires the connection.
+    /// Probing stops when either endpoint starts draining the connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a driver error on I/O, protocol failure, or keepalive expiry.
+    pub async fn run_with_keepalive<T: Timer>(
+        mut self,
+        timer: &T,
+        keepalive: Keepalive,
+    ) -> Result<(), DriverError<S::Error>> {
+        self.drive_keepalive(timer, keepalive).await
     }
 
     /// Drive the socket until it ends or the signal supplies an absolute
@@ -161,17 +227,51 @@ impl<S: Socket, R: Role> Driver<S, R> {
     /// engine's graceful shutdown exchange while accepted calls finish.
     /// At expiry, release the socket and wake unfinished calls.
     pub async fn run_until_shutdown<T: Timer>(
-        mut self,
+        self,
         timer: &T,
         signal: impl Future<Output = T::Deadline>,
     ) -> Result<(), DriverError<S::Error>> {
+        self.drive_until_shutdown(timer, signal, None).await
+    }
+
+    /// Drive periodic keepalive until the connection ends or shutdown begins.
+    /// The signal supplies the absolute deadline for graceful shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns a driver error on I/O, protocol failure, keepalive expiry,
+    /// or expiration of the graceful shutdown deadline.
+    pub async fn run_with_keepalive_until_shutdown<T: Timer>(
+        self,
+        timer: &T,
+        keepalive: Keepalive,
+        signal: impl Future<Output = T::Deadline>,
+    ) -> Result<(), DriverError<S::Error>> {
+        self.drive_until_shutdown(timer, signal, Some(keepalive))
+            .await
+    }
+
+    async fn drive_until_shutdown<T: Timer>(
+        mut self,
+        timer: &T,
+        signal: impl Future<Output = T::Deadline>,
+        keepalive: Option<Keepalive>,
+    ) -> Result<(), DriverError<S::Error>> {
         let deadline = {
             let mut signal = pin!(signal);
+            let mut driving = pin!(async {
+                match keepalive {
+                    Some(keepalive) => self.drive_keepalive(timer, keepalive).await,
+                    None => self.drive().await,
+                }
+            });
             poll_fn(|cx| {
                 if let Poll::Ready(deadline) = signal.as_mut().poll(cx) {
                     return Poll::Ready(Ok(Some(deadline)));
                 }
-                self.poll_io(cx, Drive::Run)
+                driving
+                    .as_mut()
+                    .poll(cx)
                     .map(|result| result.map(|()| None))
             })
             .await?
@@ -186,58 +286,153 @@ impl<S: Socket, R: Role> Driver<S, R> {
         Ok(())
     }
 
+    async fn drive(&mut self) -> Result<(), DriverError<S::Error>> {
+        poll_fn(|cx| self.poll_io(cx, Drive::Run)).await?;
+        Ok(())
+    }
+
+    async fn drive_keepalive<T: Timer>(
+        &mut self,
+        timer: &T,
+        keepalive: Keepalive,
+    ) -> Result<(), DriverError<S::Error>> {
+        let mut progress = poll_fn(|cx| self.poll_io(cx, Drive::WaitForSetup)).await?;
+        // Keep the high bit set so these payloads cannot equal the engine's
+        // reserved ASCII shutdown payload.
+        let mut sequence = 1_u64 << 63;
+        while matches!(progress, Progress::Ready | Progress::Acknowledged) {
+            let interval = timer.deadline(Some(keepalive.interval));
+            if let Ok(result) = timer
+                .until(
+                    interval,
+                    poll_fn(|cx| self.poll_io(cx, Drive::WaitForProbe)),
+                )
+                .await
+            {
+                progress = result?;
+                break;
+            }
+
+            let deadline = timer.deadline(Some(keepalive.timeout));
+            let mut probe = Probe {
+                payload: sequence.to_be_bytes(),
+                remaining: None,
+                flushed: false,
+            };
+            let result = timer
+                .until(
+                    deadline,
+                    poll_fn(|cx| self.poll_io(cx, Drive::Probe(&mut probe))),
+                )
+                .await;
+            progress = match result {
+                Ok(result) => result?,
+                Err(_) if self.retire.0.lifecycle() == Lifecycle::Draining => Progress::Draining,
+                Err(elapsed) => return Err(DriverError::KeepaliveTimeout(elapsed)),
+            };
+            sequence = sequence.wrapping_add(1) | (1_u64 << 63);
+        }
+        if matches!(progress, Progress::Draining) {
+            self.drive().await?;
+        }
+        Ok(())
+    }
+
     fn poll_io(
         &mut self,
         cx: &mut Context<'_>,
-        phase: Drive,
-    ) -> Poll<Result<(), DriverError<S::Error>>> {
+        mut phase: Drive<'_>,
+    ) -> Poll<Result<Progress, DriverError<S::Error>>> {
         let endpoint = &self.retire.0;
         endpoint.watch_driver(cx);
         let mut input = [0; 512];
         for _ in 0..32 {
-            let written = endpoint.output(|bytes| match self.socket.poll_write(cx, bytes) {
-                Poll::Pending => Ok(0),
-                Poll::Ready(Ok(0)) => Err(DriverError::WriteZero),
-                Poll::Ready(Ok(count)) if count <= bytes.len() => Ok(count),
-                Poll::Ready(Ok(_)) => Err(DriverError::Progress),
-                Poll::Ready(Err(error)) => Err(DriverError::Write(error)),
-            })?;
+            match &mut phase {
+                Drive::WaitForSetup | Drive::WaitForProbe | Drive::Probe(_)
+                    if endpoint.lifecycle() == Lifecycle::Draining =>
+                {
+                    return Poll::Ready(Ok(Progress::Draining));
+                }
+                Drive::Probe(probe) => {
+                    if probe.flushed && endpoint.ping_acked(probe.payload) {
+                        return Poll::Ready(Ok(Progress::Acknowledged));
+                    }
+                    if probe.remaining.is_none() && !self.read_eof {
+                        probe.remaining = endpoint.submit_ping(probe.payload);
+                    }
+                }
+                _ => {}
+            }
+
+            let force_flush = |phase: &Drive<'_>| matches!(phase, Drive::Probe(probe) if probe.remaining == Some(0) && !probe.flushed);
+            let written = if force_flush(&phase) {
+                0
+            } else {
+                endpoint.output(|bytes| match self.socket.poll_write(cx, bytes) {
+                    Poll::Pending => Ok(0),
+                    Poll::Ready(Ok(0)) => Err(DriverError::WriteZero),
+                    Poll::Ready(Ok(count)) if count <= bytes.len() => Ok(count),
+                    Poll::Ready(Ok(_)) => Err(DriverError::Progress),
+                    Poll::Ready(Err(error)) => Err(DriverError::Write(error)),
+                })?
+            };
+            if let Drive::Probe(probe) = &mut phase
+                && let Some(remaining) = &mut probe.remaining
+            {
+                *remaining = remaining.saturating_sub(written);
+            }
             self.needs_flush |= written != 0;
             let output_len = endpoint.output_len();
             // A buffered writer may need a flush to accept further bytes.
             let flushed = if self.needs_flush
-                && (output_len == 0 || written == 0)
+                && (output_len == 0 || written == 0 || force_flush(&phase))
                 && let Poll::Ready(result) = self.socket.poll_flush(cx)
             {
                 result.map_err(DriverError::Write)?;
                 self.needs_flush = false;
+                if let Drive::Probe(probe) = &mut phase
+                    && probe.remaining == Some(0)
+                {
+                    probe.flushed = true;
+                    if endpoint.ping_acked(probe.payload) {
+                        return Poll::Ready(Ok(Progress::Acknowledged));
+                    }
+                }
                 true
             } else {
                 false
             };
             let done = endpoint.is_done();
             if !self.needs_flush && (done || self.read_eof) {
-                return if phase == Drive::Establish || (phase == Drive::Shutdown && !done) {
+                return if matches!(phase, Drive::Establish)
+                    || (matches!(phase, Drive::Shutdown) && !done)
+                {
                     Poll::Ready(Err(DriverError::Closed))
                 } else {
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(Progress::Finished))
                 };
             }
-            if phase == Drive::Establish
+            if matches!(phase, Drive::Establish | Drive::WaitForSetup)
                 && !self.needs_flush
                 && output_len == 0
                 && endpoint.is_ready()
             {
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok(Progress::Ready));
             }
             if !self.read_eof && output_len < MAX_OUTPUT as usize {
                 match self.socket.poll_read(cx, &mut input) {
                     Poll::Ready(Ok(0))
-                        if !done && (phase != Drive::Run || endpoint.active().1 != 0) =>
+                        if !done
+                            && (matches!(
+                                phase,
+                                Drive::Establish | Drive::Shutdown | Drive::WaitForSetup
+                            ) || endpoint.active().1 != 0) =>
                     {
                         return Poll::Ready(Err(DriverError::Closed));
                     }
-                    Poll::Ready(Ok(0)) if !self.needs_flush => return Poll::Ready(Ok(())),
+                    Poll::Ready(Ok(0)) if !self.needs_flush => {
+                        return Poll::Ready(Ok(Progress::Finished));
+                    }
                     Poll::Ready(Ok(0)) => self.read_eof = true,
                     Poll::Ready(Ok(count)) => {
                         let bytes = input.get(..count).ok_or(DriverError::Progress)?;
@@ -311,7 +506,7 @@ mod tests {
             driver.socket.flush = Poll::Ready(result);
             let completion = driver.poll_io(&mut cx, Drive::Run);
             match result {
-                Ok(()) => assert!(matches!(completion, Poll::Ready(Ok(())))),
+                Ok(()) => assert!(matches!(completion, Poll::Ready(Ok(Progress::Finished)))),
                 Err(code) => assert!(
                     matches!(completion, Poll::Ready(Err(DriverError::Write(actual))) if actual == code)
                 ),

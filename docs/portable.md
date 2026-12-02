@@ -186,10 +186,11 @@ the error-body limit and the metadata count and byte limits.
 `EnvelopeWriter::message` writes and flushes one message. The adapter
 implements `BodyWrite::flush` when its writer buffers output. Finish a
 request with `finish_request` and a response with `finish_response`.
-Terminal serialization uses a temporary allocation from the global
-heap and checks its wire size before writing. The terminal envelope
-logically ends the response. The adapter drains remaining HTTP framing
-within its limits or retires the connection or stream.
+Terminal and unary error JSON stage at most the smaller of
+`max_error_bytes` and the supplied output length. Serialization checks
+the wire size before writing and preserves terminal trailer order. The
+terminal envelope logically ends the response. The adapter drains remaining
+HTTP framing within its limits or retires the connection or stream.
 
 An incomplete envelope yields `EnvelopeError::Truncated`. EOF before
 the response terminal yields `MissingEnd`. Invalid terminal JSON or
@@ -334,6 +335,12 @@ RPC tasks on the same executor thread.
   unary calls. Pass exchanges from `accept_streaming()` to generated
   server-streaming or client-streaming dispatch. For bidirectional calls,
   `accept()` returns the request head and two independent stream halves.
+- Use `Driver::run_with_keepalive` or `Driver::run_with_keepalive_until_shutdown`
+  to probe a connection with a caller-provided clock. Set a positive interval
+  and timeout with `Keepalive::new`. The interval starts after setup and after
+  each successful probe. Each timeout covers queueing through flush and a
+  matching ACK. Expiry returns `DriverError::KeepaliveTimeout` and disconnects
+  the endpoint. Local shutdown and peer GOAWAY stop probing.
 - Use `Pool<N>` for up to `N` connections to one
   scheme and authority. Reserve a slot before dialing to count connections
   still in setup. With the `auto-reconnect` feature, an `AutoPool` can make one
