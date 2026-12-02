@@ -79,7 +79,7 @@ pub use unary::{UnaryBody, UnaryError, UnaryExchange};
 pub const WINDOW: u32 = 65_535;
 /// Configured output buffer limit, in bytes.
 pub const MAX_OUTPUT: u32 = 4096;
-/// Qualified two-stream configuration with manually released receive credit.
+/// Two-stream configuration. Reading a body releases receive credit.
 pub const CONFIG: Config = Config::new()
     .max_concurrent_streams(2)
     .stream_window(WINDOW)
@@ -725,7 +725,7 @@ enum RequestMethod {
 }
 
 impl Dial {
-    /// Start a cleartext client endpoint with the qualified configuration.
+    /// Create a dial for cleartext HTTP/2 with the supplied wire authority.
     pub fn new(authority: String) -> Self {
         Self {
             endpoint: Endpoint::client(),
@@ -828,7 +828,7 @@ impl ClientTransport for Dial {
 }
 
 impl Endpoint<Client> {
-    /// Start a cleartext client endpoint with the qualified configuration.
+    /// Create a cleartext client endpoint using [CONFIG].
     pub fn client() -> Self {
         Self::client_with_scheme(Scheme::Http)
     }
@@ -839,7 +839,7 @@ impl Endpoint<Client> {
 }
 
 impl Endpoint<Server> {
-    /// Start a server endpoint with the qualified configuration.
+    /// Create a server endpoint using [CONFIG].
     pub fn server() -> Self {
         Self::new(ServerConn::new(CONFIG), Scheme::Http)
     }

@@ -1,7 +1,6 @@
 kind: Added
 body: |-
-    Add the independent `connectrpc-portable/streaming` feature for
-    incremental Connect envelopes with caller-provided storage and
-    bounded terminal JSON and metadata. Opt in to generated server
-    streaming and client streaming through the portable profile.
+    Enable `connectrpc-portable/streaming` for generated Connect
+    server-streaming and client-streaming bindings. The envelope reader uses
+    caller-provided storage and applies limits to terminal JSON and metadata.
 time: 2026-11-29T11:20:00.000000000+00:00

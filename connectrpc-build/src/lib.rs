@@ -124,18 +124,16 @@ impl Config {
         self
     }
 
-    /// Generate portable streaming bindings behind a consumer Cargo feature.
-    ///
-    /// Forward this feature to `connectrpc-portable/streaming`.
+    /// Gate generated server-streaming and client-streaming bindings behind a
+    /// Cargo feature that enables `connectrpc-portable/streaming`.
     #[must_use]
     pub fn portable_streaming_feature(mut self, feature: impl Into<String>) -> Self {
         self.options.portable_streaming_feature = Some(feature.into());
         self
     }
 
-    /// Generate portable bidirectional bindings behind a consumer Cargo feature.
-    ///
-    /// Forward this feature to `connectrpc-portable/bidirectional`.
+    /// Gate generated bidirectional bindings behind a Cargo feature that
+    /// enables `connectrpc-portable/bidirectional`.
     #[must_use]
     pub fn portable_bidirectional_feature(mut self, feature: impl Into<String>) -> Self {
         self.options.portable_bidirectional_feature = Some(feature.into());

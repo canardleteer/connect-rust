@@ -16,6 +16,7 @@ A [Tower](https://docs.rs/tower/latest/tower/)-based Rust implementation of [Con
 **Documentation:**
 
 - [User guide](docs/guide.md) - long-form coverage of installation, code generation, server/client usage, streaming, tower middleware, TLS, and errors.
+- [Portable ConnectRPC](docs/portable.md) for `no_std` targets with `alloc`.
 - [`examples/`](examples/) - runnable end-to-end examples (streaming, tower middleware, TLS, multi-service, browser/wasm, Bazel).
 - [docs.rs](https://docs.rs/connectrpc) - API reference.
 
@@ -26,9 +27,6 @@ connectrpc provides:
 - **`connectrpc`** — A Tower-based runtime library implementing the Connect protocol
 - **`protoc-gen-connect-rust`** — A `protoc` plugin that generates service traits, clients, and message types
 - **`connectrpc-build`** — `build.rs` integration for generating code at build time
-- **`connectrpc-portable`** — A `no_std` Connect runtime with caller-provided buffers, separately gated streaming APIs, and optional ProtoJSON. [Portable guide](docs/portable.md)
-- **`connectrpc-portable-http1`** — An HTTP/1.1 adapter for generated unary, server-streaming, client-streaming, and half-duplex bidirectional calls over embedded async I/O. [HTTP/1.1 usage](docs/portable.md#http11-unary)
-- **`connectrpc-portable-http2`** — An HTTP/2 adapter for all four RPC shapes with caller-driven socket I/O. [HTTP/2 usage](docs/portable.md#http2)
 - **`connectrpc-health`** — The standard `grpc.health.v1.Health` service, for `grpc_health_probe` / kubelet gRPC probes / service-mesh health checks
 - **`connectrpc-reflection`** — The standard gRPC server reflection service (`grpc.reflection.v1` + `v1alpha`), so `grpcurl`, `buf curl`, Postman, and `grpcui` can discover and call your services
 - **`connectrpc-types`** — Shared `google.rpc` message types: `Status`, `Code`, and the standard error details (`BadRequest`, `ErrorInfo`, `RetryInfo`, …) to attach to a `ConnectError`

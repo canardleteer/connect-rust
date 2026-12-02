@@ -1,7 +1,7 @@
 kind: Added
 body: |-
-    Add `connectrpc-portable` for unary Connect POSTs on Rust 1.100
-    targets with `core` and `alloc`. The opt-in portable generator profile
-    emits typed clients and statically dispatched servers for binary
-    protobuf and optional ProtoJSON with adapter-owned I/O and deadlines.
+    The new `connectrpc-portable` runtime supports unary Connect POSTs on Rust
+    1.100 targets with `core` and `alloc`. Select the portable generator profile
+    for typed clients and servers with binary protobuf or optional ProtoJSON.
+    The application provides I/O and deadlines.
 time: 2026-11-29T10:40:00.000000000+00:00

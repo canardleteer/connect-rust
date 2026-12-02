@@ -102,8 +102,9 @@ enum Drive {
 
 impl Dial {
     /// Complete routing and the HTTP/2 handshake under one absolute deadline.
-    /// `connect` supplies the scheme, authority, and connected socket after
-    /// any caller-managed TLS handshake and certificate verification.
+    /// The `connect` future supplies the connected socket and its HTTP
+    /// authority, including the scheme. Complete any TLS handshake and
+    /// certificate verification before returning the socket.
     /// Readiness requires valid peer SETTINGS, the peer's acknowledgment of
     /// our SETTINGS, and transmission of the client's handshake output.
     /// Poll the returned driver alongside generated calls.

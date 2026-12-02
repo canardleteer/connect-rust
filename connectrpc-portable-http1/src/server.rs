@@ -116,12 +116,13 @@ pub enum UnaryError<E> {
 ///
 /// The callback reads the request into caller-provided storage before
 /// invoking generated dispatch. It can answer a prepared rejection without
-/// reading the body. Apply header, call, and reply deadlines from the caller,
-/// then use [Server::retire] under a short cleanup deadline.
+/// reading the body. Apply the caller’s deadlines to header reads, dispatch,
+/// and reply writes. Use [Server::retire] under a short cleanup deadline.
 ///
 /// # Errors
 ///
-/// Returns HTTP framing or I/O failures, or a local response encoding error.
+/// Returns [UnaryError::Http] for HTTP framing and socket failures or
+/// [UnaryError::Response] if dispatch cannot encode a reply.
 pub async fn accept_unary<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
     read: R,
     write: W,
@@ -183,7 +184,7 @@ pub async fn accept_unary_with_compression<'io, 'reply, R: Read, W: Write<Error 
 ///
 /// # Errors
 ///
-/// Returns HTTP framing or I/O failures, or a local response encoding error.
+/// Returns the same errors as [accept_unary].
 pub async fn accept_unary_with_get<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
     read: R,
     write: W,
@@ -215,7 +216,8 @@ pub async fn accept_unary_with_get<'io, 'reply, R: Read, W: Write<Error = R::Err
 ///
 /// # Errors
 ///
-/// Returns HTTP framing or I/O failures, or a local response encoding error.
+/// Returns the errors described by [accept_unary]. Response compression
+/// failures also return [UnaryError::Response].
 pub async fn accept_unary_with_get_config<'io, 'reply, R: Read, W: Write<Error = R::Error>>(
     read: R,
     write: W,

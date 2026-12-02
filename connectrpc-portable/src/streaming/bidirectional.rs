@@ -149,7 +149,7 @@ pub struct Sender<'a, M, W: ResetStream> {
 }
 
 impl<M: Message, W: BodyWrite + ResetStream> Sender<'_, M, W> {
-    /// Encode, write, and flush one message, using the supplied storage.
+    /// Encode one message into the supplied storage, then write and flush it.
     ///
     /// # Errors
     ///

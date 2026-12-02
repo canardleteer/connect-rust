@@ -1,3 +1,6 @@
 kind: Added
-body: Portable connectors can preserve HTTPS routing and HTTP/2 scheme through pooled setup and replacement. The HTTP/2 driver flushes caller-supplied buffered sockets, including TLS streams.
+body: |-
+    Portable HTTP/2 pools preserve the HTTPS scheme and authority when
+    establishing or replacing connections. The socket driver flushes
+    caller-provided buffered transports, including TLS streams.
 time: 2026-12-01T23:00:00.000000000+00:00

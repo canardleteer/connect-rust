@@ -1,5 +1,5 @@
 kind: Added
 body: |-
-    Stream uploads with `connectrpc-portable-http1`, including early
-    peer completion during a blocked request write.
+    `connectrpc-portable-http1` supports client streaming and can read an early
+    server reply while a request write is blocked.
 time: 2026-11-29T16:42:00.000000000+00:00

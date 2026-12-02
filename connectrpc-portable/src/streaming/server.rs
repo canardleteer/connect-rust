@@ -161,8 +161,8 @@ impl<'a> Request<'a> {
 
     /// Prepare a binary RPC using an adapter that carries status in HTTP trailers.
     ///
-    /// The adapter validates the wire media type, encoding, and all header fields
-    /// before passing the application's metadata and parsed timeout here.
+    /// The adapter validates the media type and encoding. It checks all header
+    /// fields before passing the application metadata and parsed timeout here.
     ///
     /// # Errors
     /// Returns an invalid method or path, or a metadata budget violation.

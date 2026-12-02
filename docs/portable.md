@@ -1,21 +1,22 @@
-# Portable Connect RPC
+# Portable ConnectRPC
 
-`connectrpc-portable` provides Connect clients and servers for
-Rust 1.100 targets with `core` and `alloc`. It uses identity encoding by default and
-supports binary protobuf and optional message ProtoJSON. The HTTP adapter
-supplies sockets, HTTP framing, deadlines, and cancellation. An adapter can
-serve a call in one task with a handler that borrows local state.
+`connectrpc-portable` provides Connect clients and servers for `no_std` targets
+with `alloc`. The runtime and both HTTP adapters require Rust 1.100. The
+application supplies the socket and any TLS setup. The adapters handle HTTP
+framing, and the application drives I/O and enforces deadlines. A handler can
+borrow local state across awaits on a single task.
 
-The default `unary` feature enables the generated client and server APIs.
-The independent `streaming` feature enables Connect envelope framing and
-server-streaming and client-streaming clients and servers.
-`bidirectional` enables split request and response streams and pulls in
-`streaming`. A build without RPC features exposes binary codecs, scratch
-storage, limits, and status types. The `json` feature adds ProtoJSON message support.
-Connect status bodies and terminal responses use JSON in all profiles.
-The portable HTTP profile defaults to identity encoding. HTTP/1.1 and HTTP/2
-adapters can opt into cacheable GET for side-effect-free unary methods. The caller supplies
-the socket and any TLS setup.
+- `unary` is enabled by default and supports generated unary clients and servers.
+- `streaming` adds Connect envelope framing for server-streaming and
+  client-streaming calls. It can be enabled independently of `unary`.
+- `bidirectional` enables `streaming` and adds split request and response streams.
+- `json` adds ProtoJSON message codecs. Connect status bodies and terminal
+  responses use JSON regardless of this setting.
+
+The binary codecs and scratch buffers remain available with all RPC features
+disabled. This build also exposes the runtime's limit and status types.
+Both HTTP adapters use identity encoding by default and support opt-in
+cacheable GET for side-effect-free unary methods.
 
 ## Generate bindings
 
@@ -61,7 +62,7 @@ bindings. Register a table with a service key in `Registry`, then look up
 the request's exact path to select a generated server. A conflict returns
 the duplicate path and preserves the previous registrations.
 
-## Drive an exchange
+## Drive a unary exchange
 
 The generated client wraps `unary::Client::new(adapter, limits)`.
 Supply a request message, `CallOptions`, and `ClientBuffers` to a typed
@@ -227,7 +228,7 @@ Returning `EndStream` sends the final success or failure and trailers.
 The handler's future can borrow its task-local state across these
 writes.
 
-| Server-streaming trigger | Result and cleanup |
+| Server-streaming failure | Result and cleanup |
 | --- | --- |
 | Missing or extra request messages | The server sends a terminal `unimplemented` status. Dispose of any unread request framing. |
 | An envelope claims compression under identity | The server reports terminal `internal`. The client reports an envelope failure when it receives such a frame. |
@@ -238,8 +239,8 @@ writes.
 
 ## Client-streaming procedures
 
-The same generation settings expose client-streaming methods on the
-streaming client, server, and handler trait. Supply a `RequestSource`
+The server-streaming generation settings also enable client-streaming methods.
+Supply a `RequestSource`
 and `UploadBuffers` to a typed client method. The source produces one
 owned message at a time. Returning `None` finishes the request HTTP
 body. The send slice is reused for each message and then for decoding
@@ -299,7 +300,7 @@ half and release unread or unsent data when the runtime cancels a stream.
 It must tolerate a reset requested by each half. After a reset, the adapter
 can keep unrelated streams and a healthy connection in use.
 
-| Bidirectional trigger | Result and cleanup |
+| Bidirectional failure | Result and cleanup |
 | --- | --- |
 | Outgoing message exceeds its wire or scratch limit | `Sender::send` returns a codec or capacity error before starting that message. Caller storage is reusable and another message can be sent. |
 | Peer sends an oversized or malformed envelope, protobuf, or JSON | The receiver returns a framing, decode, or parse error. The client resets that stream and releases reply storage. A server can send a terminal status after a request error if its response writer is still usable. |
@@ -309,26 +310,43 @@ can keep unrelated streams and a healthy connection in use.
 | Terminal envelope is missing, invalid, or followed by extra body bytes | The client receives `MissingEnd`, `EndStream`, or `AfterEnd` and resets that stream. |
 | Complete terminal response with a peer error | `next` returns the remote status and retains the leading and terminal metadata. The adapter may reuse the connection after stream cleanup. |
 
+## HTTP adapters
+
+Add the adapter you need alongside `connectrpc-portable`. Both adapters carry
+protobuf and ProtoJSON for Connect and support all four RPC shapes. Enable the
+adapter's `unary` feature for bare-message calls. When using Git dependencies
+from this repository, pin the runtime, the selected adapter, and
+`connectrpc-build` to the same full commit SHA.
+
 ### HTTP/2
 
-Add `connectrpc-portable-http2` alongside the portable runtime. The standalone
-Rust 1.100 crate uses `h2-net` 0.3.1 for cleartext HTTP/2 over caller-driven
-I/O. Binary protobuf and ProtoJSON use the same transport. Enable the
-adapter's `unary` feature for bare-message calls.
+`connectrpc-portable-http2` uses `h2-net` 0.3.1. Run the socket driver and
+RPC tasks on the same executor thread.
 
-Construct `connectrpc_portable_http2::Dial::new(authority)` and clone its
-`endpoint` for the socket driver. Give the dial to the generated client.
-On the server, use `accept_unary()` and its dispatch callback for unary
-calls, or pass the exchange from `accept_streaming()` to generated server-
-or client-streaming dispatch. For bidirectional calls, `accept()` supplies
-the HTTP request head and two independent stream halves. Drive application
-and socket work on a single executor thread.
+- Call `Dial::establish` with an absolute deadline and a
+  future that yields a `Connected` socket. Give the returned dial to the
+  generated client and poll the returned driver alongside its calls.
+  For HTTPS, supply an HTTPS authority and a socket whose TLS handshake
+  and certificate verification are complete. Negotiate `h2` with ALPN
+  and implement `Socket::poll_flush` for buffered TLS writes.
+- Pass the accepted server socket to `Driver::server` and drive it
+  alongside the endpoint. Use `accept_unary()` and its dispatch callback for
+  unary calls. Pass exchanges from `accept_streaming()` to generated
+  server-streaming or client-streaming dispatch. For bidirectional calls,
+  `accept()` returns the request head and two independent stream halves.
+- Use `Pool<N>` for up to `N` connections to one
+  scheme and authority. Reserve a slot before dialing to count connections
+  still in setup. With the `auto-reconnect` feature, an `AutoPool` can make one
+  bounded setup attempt on demand when no ready connection is available.
+  Choose whether the triggering call waits for the attempt or signals
+  `run_reconnect` and returns immediately.
 
-Register the driver waker with `watch_driver`, feed bounded reads to `input`,
-and use `output` for nonblocking socket writes. Keep driving the socket while
-application readers or writers are pending. After `shutdown`, drain until
-`is_done`. On socket EOF or an I/O error, call `disconnected` to wake calls.
-The application owns socket setup, call deadlines, and message storage.
+For a custom driver, create a dial with `Dial::new(authority)` for cleartext
+or `Dial::with_authority` for an explicit scheme. Clone its endpoint.
+Register the driver waker with `watch_driver`, feed reads to `input`, and
+pass pending output to the socket through `output`. Keep driving I/O while
+an RPC is pending. After `shutdown`, drain until `is_done`. On socket EOF or
+an I/O error, call `disconnected` to wake pending calls.
 
 Each connection has two stream slots, a 65,535-byte receive window per stream,
 a 131,070-byte receive window for the connection, and a 4,096-byte configured
@@ -338,9 +356,9 @@ resets that stream and releases its storage so the other stream can progress.
 
 ### Native gRPC over HTTP/2
 
-Enable the HTTP/2 adapter's `grpc` feature for protobuf over
-cleartext HTTP/2. Use `GrpcDial::new(authority)` as the generated client's
-transport and drive its endpoint as above. Accept server calls with
+Enable the HTTP/2 adapter's `grpc` feature for native protobuf gRPC.
+Use `GrpcDial::new(authority)` as the generated client's cleartext transport
+and drive its endpoint with a custom driver. Accept server calls with
 `accept_grpc()`. With the `unary` feature, use `dispatch_unary` to read one
 framed request and pass it to the generated server's `dispatch_prepared`
 method. A successful unary reply contains one message, which may encode to
@@ -359,11 +377,11 @@ and remains available as binary trailing metadata after decoding.
 
 ### HTTP/1.1 unary
 
-Enable the adapter's `unary` feature and use `connectrpc_portable_http1::Client`
-as the transport in the generated unary client. Supply connected read and
+Use `connectrpc_portable_http1::Client` as the transport in the generated
+unary client. Supply connected read and
 write halves, an authority, header scratch, and a `Timer`. The adapter sends
 a fixed-length POST and applies the same absolute deadline to its request
-and response I/O. Both binary protobuf and ProtoJSON use the same transport.
+and response I/O.
 
 Use `unary::Client::call_get` with a generated unary descriptor whose
 idempotency level is `NO_SIDE_EFFECTS`. Supply `GetLimits` to bound the request
@@ -418,10 +436,8 @@ response message.
 
 ### HTTP/1.1 half-duplex
 
-Add `connectrpc-portable-http1` alongside the portable runtime and select the
-generated bidirectional feature. The adapter uses cleartext HTTP/1.1, identity
-encoding by default and one connection per call. Binary protobuf and ProtoJSON share the
-same transport. The hosted workspace and the adapter declare their own MSRVs.
+Select the generated bidirectional feature. The adapter uses HTTP/1.1 with
+one connection per call. The application supplies connected I/O.
 
 Pass connected `embedded_io_async::Read` and `Write` halves, the Host authority,
 a mutable header scratch slice and a `connectrpc_portable_http1::Timer` to the
@@ -476,17 +492,15 @@ cargo test --locked --manifest-path connectrpc-portable-http1/Cargo.toml
 cargo check --locked --manifest-path connectrpc-portable-http1/Cargo.toml --target thumbv8m.main-none-eabihf
 ```
 
-The pinned v1.0.5 cleartext HTTP/1.1 half-duplex profile passed 25 client and
-24 server cases. The companion runbook covers reproduction, TCP interoperability
-with the hosted service in both roles, Cortex-M33 execution and RISC-V linking.
-The cleartext HTTP/2 profile covers a reply arriving before request half-close.
+The cleartext HTTP/1.1 half-duplex profile passed 25 client cases and 24 server
+cases with the v1.0.5 conformance runner. The cleartext HTTP/2 profile covered
+a reply arriving before request half-close.
 
-### Binary gRPC-Web
+## gRPC-Web
 
 Enable `grpc-web` in the portable HTTP adapter. `GrpcWebClient` uses a
 caller-supplied HTTP/1.1 socket and timer, and `GrpcWebDial` uses a caller-driven
-cleartext HTTP/2 endpoint. Both plug into the generated client types. Enable
-the adapter's `unary` feature for unary calls.
+cleartext HTTP/2 endpoint. Both plug into the generated client types.
 
 On the server, use `accept_grpc_web` and validate the request before dispatch.
 Pass the prepared request and HTTP bodies to unary dispatch, or combine the
@@ -505,7 +519,7 @@ ProtoJSON codecs to use `application/grpc-web+json`. Select the codec through
 the generated client's call options. A Protobuf-only server rejects JSON
 media at request negotiation.
 
-### Portable message compression
+## Portable message compression
 
 Configure an endpoint with `connectrpc_portable::compression::CompressionConfig` to
 register application codecs. Providers write into bounded slices and must bound
@@ -518,8 +532,8 @@ accept both configured and identity clients.
 Compression applies to Connect POST bodies and to individual Connect, native
 gRPC, and binary gRPC-Web messages. The default compression threshold is 1,024
 encoded bytes. Compressed input and output have independent request and response
-wire budgets of 8 KiB by default. The existing request, response, and status
-limits apply to decoded data, and unconfigured endpoints use identity.
+wire budgets of 8 KiB by default. The regular limits still apply to decoded
+messages and status bodies. Endpoints without compression use identity.
 
 Enable the `gzip` feature to register the portable `GzipProvider`. It uses
 pure Rust DEFLATE and checks each gzip member before delivering the result.

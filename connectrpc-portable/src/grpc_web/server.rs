@@ -28,7 +28,7 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    /// Validate media, metadata, path, and deadline before handling the body.
+    /// Validate the procedure path and parse request headers before reading the body.
     pub fn prepare(
         method: &str,
         target: &str,

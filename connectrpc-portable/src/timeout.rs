@@ -46,7 +46,7 @@ impl DeadlinePolicy {
     ///
     /// `after` converts a relative budget from the current clock instant at
     /// request preparation. It is called at most once. Keep the selected
-    /// deadline for the entire call, including reads, writes, and dispatch.
+    /// deadline for the entire call. Apply it to dispatch and all I/O.
     pub fn resolve<D: Ord>(
         self,
         caller: Option<D>,

@@ -169,7 +169,7 @@ impl<'a> ResponseHead<'a> {
 
     /// Supply a binary response head from an adapter that handles HTTP trailers.
     ///
-    /// The adapter validates the wire media type, encoding, and header bounds
+    /// The adapter checks the media type and encoding and enforces header limits
     /// before passing the response's application metadata.
     ///
     /// # Errors

@@ -138,7 +138,7 @@ pub enum Profile {
     /// The existing hosted Connect, gRPC and gRPC-Web bindings.
     #[default]
     Hosted,
-    /// Transport-independent unary POST bindings for `connectrpc-portable`.
+    /// Bindings for `connectrpc-portable` with opt-in streaming and ProtoJSON.
     Portable,
 }
 

@@ -1,7 +1,7 @@
 kind: Added
 body: |-
-    Add an opt-in `connectrpc-portable/bidirectional` feature and portable
-    generator setting for bidirectional Connect methods. Applications can
-    drive typed send and receive halves independently with caller-owned
-    storage and reset individual HTTP/2 streams through their adapter.
+    Generate bidirectional Connect bindings with
+    `connectrpc-portable/bidirectional`. Applications supply message storage and
+    can drive the typed send and receive halves independently. HTTP/2 adapters
+    can reset individual streams.
 time: 2026-11-29T12:30:00.000000000+00:00

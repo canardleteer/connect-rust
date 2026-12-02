@@ -56,7 +56,7 @@ pub enum GetError {
         /// Maximum bytes in the request target.
         limit: usize,
     },
-    /// Invalid, missing, or repeated query data.
+    /// The query contains invalid data or repeats or omits a required field.
     #[error("malformed Connect GET query")]
     Query,
     /// The HTTP request carries a body as well as a query.

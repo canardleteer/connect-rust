@@ -1,5 +1,5 @@
 kind: Added
 body: |-
-    Add `connectrpc-portable-http2`, a two-stream HTTP/2 adapter for
-    generated portable bidirectional Connect calls with caller-driven I/O.
+    `connectrpc-portable-http2` runs generated bidirectional Connect calls with
+    two stream slots per connection and caller-driven socket I/O.
 time: 2026-11-29T16:39:00.000000000+00:00
