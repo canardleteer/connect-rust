@@ -133,11 +133,22 @@ capacity until drop. Binary encoding bounds writes and a reused
 nested values, and sizing-cache spills can allocate. Buffa's binary
 element budget applies to selected decoded elements. Generated ProtoJSON
 uses serde's recursion guard and the wire-byte cap. Buffa's binary budgets
-apply to protobuf decoding. The alloc-only
-JSON serializer creates a temporary global buffer before its length is
-checked. Global-heap exhaustion can terminate firmware independently of
-the recoverable errors from a custom scratch allocator. Configure
-Buffa's JSON options and `Any` type registry at application startup.
+apply to protobuf decoding.
+
+The ProtoJSON encoder stages at most the smaller of the wire-byte limit
+and the caller's output capacity. It counts the full encoded length even
+after staging fills. If the length exceeds the wire limit, the encoder
+returns `JsonError::WireLimit`. If the length fits the wire limit but
+exceeds the output capacity, it returns `JsonError::OutputTooSmall`.
+Both errors report the full length. The encoder copies into caller output
+only on success, so a rejected encode preserves its contents.
+
+Buffa serializers can allocate temporary values separately, such as a
+base64 string for a bytes field. Budget global heap space for those
+temporaries as well as staging. Global-heap exhaustion can terminate
+firmware independently of the recoverable errors from a custom scratch
+allocator. Configure Buffa's JSON options and `Any` type registry at
+application startup.
 
 ## Unary failures
 
