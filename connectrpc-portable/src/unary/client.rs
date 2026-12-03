@@ -167,6 +167,16 @@ pub enum CallError<E> {
     Remote(Box<RemoteError>),
 }
 
+impl<E> CallError<E> {
+    /// Borrow the underlying body failure, including the original transport error.
+    pub fn body_error(&self) -> Option<&BodyError<E>> {
+        match self {
+            Self::Body(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// A status and metadata from an unsuccessful HTTP response.
 #[derive(Debug, thiserror::Error)]
 #[error("{status}")]

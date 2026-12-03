@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use connectrpc_portable::{
     Header, Limits,
     streaming::{
-        CallError, ClientStreamTransport, ClientTransport, ConnectionDisposition, EnvelopeError,
-        Request, RequestBody, RequestCompletion, RequestError, ResponseHead, ResponseTransport,
+        CallError, ClientStreamTransport, ClientTransport, ConnectionDisposition, Request,
+        RequestBody, RequestCompletion, RequestError, ResponseHead, ResponseTransport,
         ServerTransport, UploadRequest, UploadResponse, WireRequest, WireResponseHead,
         bidirectional::ResponseBody,
     },
@@ -246,12 +246,7 @@ impl UploadResponse for Rx<Client> {
 }
 
 pub(super) fn stream_write_failed(error: &CallError<Error>) -> bool {
-    match error {
-        CallError::Body(body) | CallError::Envelope(EnvelopeError::Body(body)) => {
-            body_write_failed(body)
-        }
-        _ => false,
-    }
+    error.body_error().is_some_and(body_write_failed)
 }
 
 pub(super) fn body_write_failed(error: &BodyError<Error>) -> bool {

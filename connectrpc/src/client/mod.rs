@@ -264,6 +264,22 @@ fn response_assembler(protocol: Protocol, max_message_size: usize) -> EnvelopeAs
     }
 }
 
+/// Reject terminal markers belonging to a different wire protocol.
+fn invalid_terminal_flag(protocol: Protocol, flags: u8) -> Option<String> {
+    use crate::envelope::flags::{END_STREAM, GRPC_WEB_TRAILER};
+    if flags & GRPC_WEB_TRAILER != 0 && matches!(protocol, Protocol::Grpc) {
+        return Some(format!(
+            "invalid gRPC response framing: envelope flag {flags:#04x} (gRPC-Web trailer marker) is not valid on a plain gRPC response"
+        ));
+    }
+    if flags & END_STREAM != 0 && !matches!(protocol, Protocol::Connect) {
+        return Some(format!(
+            "invalid response envelope flag {flags:#04x}: unexpected Connect END_STREAM"
+        ));
+    }
+    None
+}
+
 /// Return the end offset of a complete gRPC-Web trailer frame, if present.
 fn grpc_web_trailer_frame_end(data: &[u8]) -> Option<usize> {
     let mut offset = 0;
@@ -2713,22 +2729,10 @@ where
     let mut message_count = 0u32;
 
     while !buf.is_empty() {
-        // A set high bit marks a gRPC-Web trailer frame.
+        if let Some(detail) = invalid_terminal_flag(config.protocol, buf[0]) {
+            return Err(body_parse_error(status, resp_headers, detail));
+        }
         if buf[0] & crate::envelope::flags::GRPC_WEB_TRAILER != 0 {
-            if !matches!(config.protocol, Protocol::GrpcWeb) {
-                // Plain gRPC defines no flag in the high bit, and envelope
-                // decoding ignores unknown bits, so accepting the frame here
-                // would let a data envelope overwrite the HTTP/2 trailers.
-                return Err(body_parse_error(
-                    status,
-                    resp_headers,
-                    format!(
-                        "invalid gRPC response framing: envelope flag {:#04x} \
-                         (gRPC-Web trailer marker) is not valid on a plain gRPC response",
-                        buf[0]
-                    ),
-                ));
-            }
             let decompression = response_encoding
                 .as_deref()
                 .map(|enc| (&config.compression, enc));
@@ -2736,6 +2740,9 @@ where
                 parse_grpc_web_trailer_frame_with_compression(&buf, decompression)
             {
                 grpc_trailers = trailers;
+            }
+            if grpc_web_trailer_frame_end(&buf).is_some() {
+                buf.clear();
             }
             break;
         }
@@ -2834,6 +2841,13 @@ where
             ConnectError::internal("gRPC response missing grpc-status trailer")
         };
         err.set_response_headers(resp_headers);
+        return Err(err);
+    }
+
+    if !buf.is_empty() {
+        let mut err = ConnectError::internal("incomplete gRPC response envelope");
+        err.set_response_headers(resp_headers);
+        err.set_trailers(error_metadata_from_trailers(&grpc_trailers));
         return Err(err);
     }
 
@@ -3117,6 +3131,7 @@ enum BodyPoll {
 /// while let Some(msg) = stream.message().await? {
 ///     println!("got message: {:?}", msg);
 /// }
+/// // A Connect END_STREAM of {} succeeds with no application trailers.
 /// if let Some(trailers) = stream.trailers() {
 ///     println!("trailers: {:?}", trailers);
 /// }
@@ -3297,9 +3312,10 @@ where
                 continue;
             };
 
-            // gRPC-Web carries its trailers as a final 0x80-flagged frame in
-            // the body. (Plain gRPC does not define the bit; the streaming
-            // path ignores unknown flag bits, as it always has.)
+            if let Some(detail) = invalid_terminal_flag(self.protocol, envelope.flags) {
+                return Err(ConnectError::internal(detail).into());
+            }
+
             if matches!(self.protocol, Protocol::GrpcWeb)
                 && envelope.flags & crate::envelope::flags::GRPC_WEB_TRAILER != 0
             {
@@ -3359,7 +3375,11 @@ where
                 if trailers.as_ref().is_some_and(has_status)
                     || (trailers_only && has_status(&self.headers))
                 {
-                    Ok(())
+                    if self.assembler.has_partial() {
+                        Err(ConnectError::internal("incomplete gRPC response envelope"))
+                    } else {
+                        Ok(())
+                    }
                 } else if deadline_elapsed(self.deadline) {
                     Err(ConnectError::deadline_exceeded("request timeout"))
                 } else if trailers.is_some() {
@@ -9634,6 +9654,125 @@ mod tests {
         .expect_err("a non-200 response without a gRPC status is an error");
         assert_eq!(err.code, ErrorCode::Unavailable);
         assert_eq!(err.message.as_deref(), Some("HTTP error 503"));
+    }
+
+    fn framed_transport(
+        protocol: Protocol,
+        wire: Bytes,
+        status: Option<&'static str>,
+    ) -> impl ClientTransport<ResponseBody: Body<Error = std::io::Error> + Unpin> {
+        ServiceTransport::new(tower::service_fn(move |_| {
+            let mut response = Response::builder()
+                .header(
+                    "content-type",
+                    protocol.response_content_type(CodecFormat::Proto, true),
+                )
+                .header("x-head", "received");
+            let mut frames = Vec::new();
+            if !wire.is_empty() {
+                frames.push(http_body::Frame::data(wire.clone()));
+                if let Some(status) = status {
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", status.parse().unwrap());
+                    trailers.insert("x-tail", "received".parse().unwrap());
+                    frames.push(http_body::Frame::trailers(trailers));
+                }
+            } else if let Some(status) = status {
+                response = response.header("grpc-status", status);
+            }
+            let body = http_body_util::StreamBody::new(futures::stream::iter(
+                frames.into_iter().map(Ok::<_, std::io::Error>),
+            ));
+            std::future::ready(response.body(body))
+        }))
+    }
+
+    #[tokio::test]
+    async fn partial_envelope_before_grpc_trailers() {
+        use buffa_types::google::protobuf::{__buffa::view::StringValueView, StringValue};
+
+        for protocol in [Protocol::Grpc, Protocol::GrpcWeb] {
+            let config = ClientConfig::new("http://local".parse().unwrap()).with_protocol(protocol);
+            let mut fragments: Vec<&[u8]> = vec![&[0, 0], &[0, 0, 0, 0, 3, 10]];
+            if protocol == Protocol::GrpcWeb {
+                fragments.extend_from_slice(&[&[0x80, 0], &[0x80, 0, 0, 0, 3, 10]]);
+            }
+            for partial in fragments {
+                let wire = [Envelope::data(Bytes::new()).encode().as_ref(), partial].concat();
+                for (status, code) in [("0", ErrorCode::Internal), ("14", ErrorCode::Unavailable)] {
+                    let transport = framed_transport(protocol, wire.clone().into(), Some(status));
+                    let err = call_unary::<_, StringValue, StringValueView<'static>>(
+                        &transport,
+                        &config,
+                        Spec::client("/test.Service/Unary", StreamType::Unary),
+                        StringValue::default(),
+                        CallOptions::default(),
+                    )
+                    .await
+                    .unwrap_err();
+                    let mut stream =
+                        call_server_stream::<_, StringValue, StringValueView<'static>>(
+                            &transport,
+                            &config,
+                            Spec::client("/test.Service/Read", StreamType::ServerStream),
+                            StringValue::default(),
+                            CallOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(stream.message().await.unwrap().is_some());
+                    for error in [err, stream.message().await.unwrap_err()] {
+                        assert_eq!(error.code, code);
+                        assert_eq!(error.response_headers()["x-head"], "received");
+                        assert_eq!(error.trailers()["x-tail"], "received");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn server_stream_uses_negotiated_terminator() {
+        use buffa_types::google::protobuf::{__buffa::view::StringValueView, StringValue};
+
+        let connect_end = Envelope::end_stream(Bytes::from_static(b"{}")).encode();
+        let web_end = Envelope {
+            flags: crate::envelope::flags::GRPC_WEB_TRAILER,
+            data: Bytes::from_static(b"grpc-status: 0\r\n"),
+        }
+        .encode();
+        for (protocol, wire, status, ok) in [
+            (Protocol::Grpc, connect_end.clone(), None, false),
+            (Protocol::GrpcWeb, connect_end.clone(), None, false),
+            (Protocol::Connect, connect_end, None, true),
+            (Protocol::Grpc, web_end.clone(), None, false),
+            (Protocol::GrpcWeb, web_end, None, true),
+            (Protocol::Grpc, Bytes::new(), Some("0"), true),
+            (Protocol::GrpcWeb, Bytes::new(), Some("0"), true),
+        ] {
+            let transport = framed_transport(protocol, wire, status);
+            let config = ClientConfig::new("http://local".parse().unwrap()).with_protocol(protocol);
+            let mut stream = call_server_stream::<_, StringValue, StringValueView<'static>>(
+                &transport,
+                &config,
+                Spec::client("/test.Service/Read", StreamType::ServerStream),
+                StringValue::default(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+            if ok {
+                assert!(stream.message().await.unwrap().is_none());
+                if protocol == Protocol::Connect {
+                    assert!(stream.trailers().is_none());
+                }
+            } else {
+                assert_eq!(
+                    stream.message().await.unwrap_err().code,
+                    ErrorCode::Internal
+                );
+            }
+        }
     }
 
     #[tokio::test]

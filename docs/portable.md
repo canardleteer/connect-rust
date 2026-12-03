@@ -419,10 +419,74 @@ envelope. Drop the stream to release the response reader and its socket
 writer. Supply owned socket halves when dropping them should close the
 connection.
 
+Read through the terminal result even when the application expects exactly
+one message. A Connect END_STREAM payload of `{}` completes the call with
+empty application metadata. The hosted client's `message().await?` returns
+`None` at that point, and `trailers()` may still be `None`. The portable
+client's `next` also returns `Ok(None)`. A terminal error can arrive after
+the last message.
+
+Record the operation alongside the error. Both portable unary and streaming
+call errors expose `body_error()`. For HTTP/1.1 the nested I/O variant
+retains the error supplied by the socket or TLS reader.
+
+```rust,ignore
+use connectrpc_portable::transport::{BodyError, TransportError};
+
+let mut replies = client.watch(&request, options, send, cache).await.map_err(|err| {
+    record_call_error("open watch", &err);
+    err
+})?;
+while let Some(reply) = replies.next(receive).await.map_err(|err| {
+    record_call_error("read watch response", &err);
+    match err.body_error() {
+        Some(BodyError::Limit(limit)) => record_response_limit(*limit),
+        Some(BodyError::OutputTooSmall(size)) => record_scratch_capacity(*size),
+        Some(BodyError::Transport(TransportError::Io(
+            connectrpc_portable_http1::Error::Io(cause),
+        ))) => record_io_error(cause),
+        _ => {}
+    }
+    err
+})? {
+    consume(reply);
+}
+```
+
 For generated server dispatch, call `accept` and pass the returned exchange
 as `&mut exchange`. The adapter flushes each response envelope as the
 handler produces it. Apply the server's deadlines and retire the exchange
 with the same cleanup used for unary calls.
+
+Give each concurrent worker a socket and its own reusable storage. For
+example, run two instances of this worker on the caller's executor, sharing
+a listener that supports concurrent accepts. One worker can then accept a
+new socket while the other drains its previous connection. The listener,
+deadline, and socket shutdown helpers below belong to the application.
+
+```rust,ignore
+loop {
+    let (reader, writer) = listener.accept_halves().await?;
+    let (request, mut exchange) =
+        connectrpc_portable_http1::accept(reader, writer, &mut storage.head, limits).await?;
+    match request {
+        Ok(request) => {
+            let buffers = ServerBuffers {
+                receive: &mut storage.receive,
+                send: &mut storage.send,
+                size_cache: &mut storage.cache,
+            };
+            server.dispatch(&request, &mut exchange, buffers).await?;
+        }
+        Err(rejection) => rejection.respond(&mut exchange, limits).await?,
+    }
+    cleanup_deadline(exchange.retire(shutdown_write, discard_limit)).await??;
+}
+```
+
+Apply the worker's call deadline around accept and dispatch. A worker with a
+small task stack can use `Box::pin(server.dispatch(...)).await` when its
+executor and allocator make heap storage preferable.
 
 ### HTTP/1.1 client streaming
 

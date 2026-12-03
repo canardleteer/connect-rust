@@ -228,7 +228,7 @@ fn server_streaming_uses_one_fixed_length_request_envelope() {
 #[test]
 fn unary_fixed_length_and_single_deadline() {
     use connectrpc_portable::transport::BodyError;
-    use connectrpc_portable::unary::{CallError, Client as Unary, ClientBuffers, RequestError};
+    use connectrpc_portable::unary::{Client as Unary, ClientBuffers, RequestError};
 
     struct CountClock(Cell<usize>);
 
@@ -287,10 +287,8 @@ fn unary_fixed_length_and_single_deadline() {
                 );
             } else {
                 assert!(matches!(
-                    result,
-                    Err(CallError::Body(BodyError::Transport(
-                        TransportError::Truncated
-                    )))
+                    result.err().unwrap().body_error(),
+                    Some(BodyError::Transport(TransportError::Truncated))
                 ));
             }
             assert!(

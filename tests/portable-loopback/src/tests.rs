@@ -123,31 +123,41 @@ async fn round_trip(transport: impl ClientTransport<Error: std::fmt::Debug>, cod
     assert_eq!(reply.counter, sent.counter + 1);
 }
 
+async fn serve_http1(
+    socket: TcpStream,
+    codec: Codec,
+    shutdown: impl AsyncFnOnce(&mut Io<tokio::net::tcp::OwnedWriteHalf>) -> io::Result<()>,
+) {
+    let (read, write) = socket.into_split();
+    let mut send = [0; 256];
+    let mut head = [0; 2048];
+    let exchange = connectrpc_portable_http1::accept_unary(
+        Io(read),
+        Io(write),
+        &mut head,
+        &Limits::default(),
+        async |request, input| {
+            let request = request.unwrap();
+            let mut receive = [0; 256];
+            let body = request.read(input, &mut receive).await.unwrap();
+            EchoServer(Handler(codec))
+                .dispatch(&request, body, &mut send, &mut SizeCache::new())
+                .await
+        },
+    )
+    .await
+    .unwrap();
+    assert!(exchange.request_complete());
+
+    exchange.retire(shutdown, 128).await.unwrap();
+}
+
 async fn http1(codec: Codec) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = async {
         let (socket, _) = listener.accept().await.unwrap();
-        let (read, write) = socket.into_split();
-        let mut send = [0; 256];
-        let mut head = [0; 2048];
-        let exchange = connectrpc_portable_http1::accept_unary(
-            Io(read),
-            Io(write),
-            &mut head,
-            &Limits::default(),
-            async |request, input| {
-                let request = request.unwrap();
-                let mut receive = [0; 256];
-                let body = request.read(input, &mut receive).await.unwrap();
-                EchoServer(Handler(codec))
-                    .dispatch(&request, body, &mut send, &mut SizeCache::new())
-                    .await
-            },
-        )
-        .await
-        .unwrap();
-        assert!(exchange.request_complete());
+        serve_http1(socket, codec, async |writer| writer.0.shutdown().await).await;
     };
     let client = async {
         let (read, write) = TcpStream::connect(address).await.unwrap().into_split();
@@ -164,6 +174,57 @@ async fn http1(codec: Codec) {
         .await;
     };
     tokio::join!(server, client);
+}
+
+#[tokio::test]
+async fn second_call_completes_while_first_connection_retires() {
+    timeout(WATCHDOG, async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let authority = address.to_string();
+        let (started, retiring) = tokio::sync::oneshot::channel();
+        let (release, second_done) = tokio::sync::oneshot::channel();
+        let server = async {
+            let (first, _) = listener.accept().await.unwrap();
+            let first_worker = serve_http1(first, Codec::Proto, async |writer| {
+                writer.0.shutdown().await?;
+                started.send(()).unwrap();
+                second_done.await.unwrap();
+                Ok(())
+            });
+            let second_worker = async {
+                let (second, _) = listener.accept().await.unwrap();
+                serve_http1(second, Codec::Proto, async |writer| {
+                    writer.0.shutdown().await
+                })
+                .await;
+            };
+            tokio::join!(first_worker, second_worker);
+        };
+        let client = async {
+            let call = || async {
+                let (read, write) = TcpStream::connect(address).await.unwrap().into_split();
+                round_trip(
+                    connectrpc_portable_http1::Client::new(
+                        &authority,
+                        Io(read),
+                        Io(write),
+                        &mut [0; 2048],
+                        Clock,
+                    ),
+                    Codec::Proto,
+                )
+                .await;
+            };
+            call().await;
+            retiring.await.unwrap();
+            call().await;
+            release.send(()).unwrap();
+        };
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
 }
 
 async fn http2(codec: Codec) {
@@ -231,3 +292,5 @@ async fn http2_protobuf_and_protojson() {
         .await
         .unwrap();
 }
+
+mod response_reader;

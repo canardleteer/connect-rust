@@ -89,6 +89,16 @@ pub enum CallError<E> {
     },
 }
 
+impl<E> CallError<E> {
+    /// Borrow the underlying body failure, including the original transport error.
+    pub fn body_error(&self) -> Option<&BodyError<E>> {
+        match self {
+            Self::Body(error) | Self::Envelope(EnvelopeError::Body(error)) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 struct MessageCodec<'a, M> {
     codec: Codec,
     message: PhantomData<&'a fn(M)>,

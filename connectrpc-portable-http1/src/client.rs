@@ -269,13 +269,11 @@ impl<R: Read, W: Write<Error = R::Error>, T: Timer> streaming::ClientStreamTrans
 }
 
 fn upload_write_failed<E>(error: &CallError<E>) -> bool {
-    let body = match error {
-        CallError::Body(body) | CallError::Envelope(streaming::EnvelopeError::Body(body)) => body,
-        _ => return false,
-    };
     matches!(
-        body,
-        BodyError::Transport(TransportError::Io(_) | TransportError::Truncated)
+        error.body_error(),
+        Some(BodyError::Transport(
+            TransportError::Io(_) | TransportError::Truncated
+        ))
     )
 }
 
