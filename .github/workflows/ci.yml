@@ -323,29 +323,27 @@ jobs:
     name: Conformance (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # Exercise Cargo artifact discovery and shell quoting in both modes.
+      CARGO_TARGET_DIR: target/conformance builds
     strategy:
       fail-fast: false
       matrix:
         include:
           - mode: server
-            config: conformance/config/connect-only.yaml
-            bin: conformance-server
+            task: conformance:test-connect-only
           - mode: client
-            config: conformance/config/client-connect-only.yaml
-            bin: conformance-client
+            task: conformance:test-client-connect-only
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1 (sha-pinned)
-      - name: Download conformance runner
-        run: ./conformance/scripts/download-conformance.sh
-      - name: Build conformance binary
-        run: cargo build --locked --release -p connectrpc-conformance --bin ${{ matrix.bin }}
+      - uses: go-task/setup-task@01a4adf9db2d14c1de7a560f09170b6e0df736aa # v2 (sha-pinned)
+      - name: Test conformance launcher
+        if: matrix.mode == 'server'
+        run: ./conformance/scripts/test-run-conformance.sh
       - name: Run conformance suite
-        run: |
-          ./conformance/bin/connectconformance --mode ${{ matrix.mode }} \
-            --conf ${{ matrix.config }} \
-            -- ./target/release/${{ matrix.bin }}
+        run: task "${{ matrix.task }}"
 
   # Verify wasm32 compilation and run browser integration tests
   wasm:

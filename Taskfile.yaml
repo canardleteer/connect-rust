@@ -4,8 +4,6 @@ version: "3"
 vars:
   CONFORMANCE_VERSION: v1.0.5
   CONFORMANCE_BIN: "{{.ROOT_DIR}}/conformance/bin/connectconformance"
-  SERVER_BIN: "{{.ROOT_DIR}}/target/release/conformance-server"
-  CLIENT_BIN: "{{.ROOT_DIR}}/target/release/conformance-client"
 
 tasks:
   default:
@@ -275,7 +273,7 @@ tasks:
   conformance:build:
     desc: Build the conformance server and client binaries
     cmds:
-      - cargo build --release -p connectrpc-conformance
+      - cargo build --release ${CI:+--locked} -p connectrpc-conformance
 
   conformance:generate:
     desc: Regenerate conformance Rust code from BSR protos
@@ -285,98 +283,64 @@ tasks:
 
   conformance:test:
     desc: Run full server conformance tests
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running server conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server -- "{{.SERVER_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh server "{{.CONFORMANCE_BIN}}"
 
   conformance:test-connect-only:
     desc: Run server conformance tests for Connect protocol only
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running Connect-only server conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
-          --conf "{{.ROOT_DIR}}/conformance/config/connect-only.yaml" \
-          -- "{{.SERVER_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh server "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/connect-only.yaml
 
   conformance:test-connect-tls:
     desc: Run server conformance tests for Connect protocol with TLS
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running Connect+TLS server conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
-          --conf "{{.ROOT_DIR}}/conformance/config/connect-tls.yaml" \
-          -- "{{.SERVER_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh server "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/connect-tls.yaml
 
   conformance:test-client-connect-only:
-    desc: Run client conformance tests for Connect protocol (unary)
-    deps: [conformance:download, conformance:build]
+    desc: Run client conformance tests for Connect protocol
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running Connect-only client conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
-          --conf "{{.ROOT_DIR}}/conformance/config/client-connect-only.yaml" \
-          -- "{{.CLIENT_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh client "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/client-connect-only.yaml
 
   conformance:test-client-grpc-only:
     desc: Run client conformance tests for gRPC protocol
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running gRPC-only client conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
-          --conf "{{.ROOT_DIR}}/conformance/config/client-grpc-only.yaml" \
-          -- "{{.CLIENT_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh client "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/client-grpc-only.yaml
 
   conformance:test-client-grpc-web-only:
     desc: Run client conformance tests for gRPC-Web protocol
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running gRPC-Web-only client conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode client \
-          --conf "{{.ROOT_DIR}}/conformance/config/client-grpc-web-only.yaml" \
-          -- "{{.CLIENT_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh client "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/client-grpc-web-only.yaml
 
   conformance:test-grpc-only:
     desc: Run server conformance tests for gRPC protocol only
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running gRPC-only server conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
-          --conf "{{.ROOT_DIR}}/conformance/config/grpc-only.yaml" \
-          -- "{{.SERVER_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh server "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/grpc-only.yaml
 
   conformance:test-grpc-web-only:
     desc: Run server conformance tests for gRPC-Web protocol only
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running gRPC-Web-only server conformance tests..."
-        echo ""
-        RUST_LOG=warn "{{.CONFORMANCE_BIN}}" --mode server \
-          --conf "{{.ROOT_DIR}}/conformance/config/grpc-web-only.yaml" \
-          -- "{{.SERVER_BIN}}"
+      - RUST_LOG=warn ./conformance/scripts/run-conformance.sh server "{{.CONFORMANCE_BIN}}"
+          --conf conformance/config/grpc-web-only.yaml
 
   conformance:test-verbose:
     desc: Run server conformance tests with verbose output
-    deps: [conformance:download, conformance:build]
+    deps: [conformance:download]
     cmds:
-      - |
-        echo "Running server conformance tests (verbose)..."
-        echo ""
-        RUST_LOG=debug "{{.CONFORMANCE_BIN}}" --mode server -v -- "{{.SERVER_BIN}}"
+      - RUST_LOG=debug ./conformance/scripts/run-conformance.sh server "{{.CONFORMANCE_BIN}}" -v
 
   conformance:clean:
     desc: Remove downloaded conformance runner

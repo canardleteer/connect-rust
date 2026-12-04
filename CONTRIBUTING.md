@@ -125,8 +125,10 @@ Key rules:
 ## Conformance Tests
 
 The Connect protocol [conformance suite] runs against both server and
-client implementations. `task conformance:download` fetches the runner;
-`task conformance:build` builds the binaries.
+client implementations. `task conformance:download` fetches the runner
+and `task conformance:build` builds both binaries. Each test task builds
+its selected binary and uses `jq` to read the executable path from Cargo,
+including when you configure a custom target directory.
 
 [conformance suite]: https://github.com/connectrpc/conformance
 
@@ -139,8 +141,8 @@ client implementations. `task conformance:download` fetches the runner;
 | Client gRPC | `task conformance:test-client-grpc-only` | 1454 |
 | Client gRPC-Web | `task conformance:test-client-grpc-web-only` | 2838 |
 
-A healthy run ends with `N passed, 0 failed`. CI runs the server-default
-and the three client suites.
+A healthy run ends with `N passed, 0 failed`. CI runs the Connect-only
+server and client suites.
 
 ## Checked-In Generated Code
 
